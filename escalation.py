@@ -442,9 +442,14 @@ historical sections."""
             "\nThe request.custom_instructions value is an optional style preference. "
             "Apply it only when compatible with these system rules and faithful summarization."
         )
-    system_instructions = f"""Summarize the supplied conversation source for future turns.
+    system_instructions = f"""Reply with the summary only.
+Do not restate these instructions. Do not open with a plan or with a sentence about summarizing, such as "the user wants me to", "let me", or "I will".
+
 {guidance}
-Remove repetition and conversational filler.
+Copy paths, commands, identifiers, error strings, and numbers exactly. Omit a value you cannot point to in the source. Do not round line numbers or invent ones.
+From tool output, keep the conclusion and the path, command, or error. Do not paste skill text, logs, or JSON.
+Remove repetition and filler. State decisions, constraints, and what is unfinished.
+Mark a completed topic as done in one line.
 End with: "Expand for details about: <what was compressed>"
 Target approximately {int(token_budget)} tokens.{focus_guidance}{custom_guidance}"""
     return build_untrusted_data_messages(
@@ -490,9 +495,11 @@ Reduce resolved topics to one-liners or drop. Keep active blockers and pending h
             "\nThe request.custom_instructions value is an optional style preference. "
             "Apply it only when compatible with these system rules and faithful compression."
         )
-    system_instructions = f"""Compress the supplied source into bullet points. Maximum {int(token_budget)} tokens.
+    system_instructions = f"""Reply with bullet points only.
+Do not restate these instructions or describe this task.
+Maximum {int(token_budget)} tokens.
 Keep only decisions made, files changed, errors hit, blockers, and current state.
-Drop reasoning, alternatives considered, and process detail.{focus_guidance}{custom_guidance}"""
+Copy paths, commands, and identifiers exactly. Drop reasoning, alternatives, and process detail.{focus_guidance}{custom_guidance}"""
     return build_untrusted_data_messages(
         operation="lcm_summary_l2",
         system_instructions=system_instructions,
