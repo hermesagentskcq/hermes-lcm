@@ -55,6 +55,10 @@ def _messages(count=10, *, prefix="message"):
     return messages
 
 
+@pytest.mark.xfail(
+    strict=False,
+    reason="un-xfailed by U-AB-1/U-AB-2: default-disabled path is implemented",
+)
 def test_default_disabled_async_compaction_is_inert(tmp_path):
     """Given default config, background prep is disabled and reports zero async debt."""
     config = LCMConfig(

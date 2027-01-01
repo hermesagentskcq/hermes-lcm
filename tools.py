@@ -6547,6 +6547,7 @@ def lcm_status(args: Dict[str, Any], **kwargs) -> str:
         "preset_suggestion": preset_status_payload(engine),
         "ingest_reconciliation": ingest_reconciliation,
         "runtime_identity": runtime_identity,
+        "async_compaction": full_status.get("async_compaction"),
         "lifecycle": lifecycle,
         "lifecycle_fragmentation": lifecycle_fragmentation,
     })
@@ -6882,6 +6883,23 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
             "check": "context_pressure",
             "status": "pass" if usage_pct < threshold_pct else "warn",
             "detail": f"{usage_pct}% used, compaction triggers at {threshold_pct}%",
+        })
+
+    # 8. Async/background compaction (warn-only; pass when disabled — OI-AB-8)
+    try:
+        async_status = engine.get_async_compaction_status()
+        async_anomalies = engine.async_compaction_doctor_anomalies()
+        checks.append({
+            "check": "async_compaction",
+            "status": "warn" if async_anomalies else "pass",
+            "detail": {**async_status, "anomalies": async_anomalies}
+            if async_anomalies else async_status,
+        })
+    except Exception as e:
+        checks.append({
+            "check": "async_compaction",
+            "status": "warn",
+            "detail": str(e),
         })
 
     overall = "healthy"
