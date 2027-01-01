@@ -705,6 +705,16 @@ class AsyncCompactionMixin:
             for chunk in pending_chunks:
                 chunk_messages = [msg for msg, _sid in chunk]
                 chunk_store_ids = sorted(sid for _msg, sid in chunk)
+                # Side work (U-AB-7, section 3.9): best-effort extraction and
+                # assertion scheduling per chunk, reusing the foreground
+                # paths. Failure here never blocks preparation.
+                try:
+                    if self._config.extraction_enabled:
+                        self._run_pre_compaction_extraction(chunk_messages)
+                    if bool(getattr(self._config, "assertion_extraction_enabled", False)):
+                        self._schedule_pre_compaction_assertions(chunk_messages)
+                except Exception:
+                    logger.exception("async background compaction side work failed; continuing prep")
                 previous_map = getattr(self, "_current_compress_store_ids_by_message_id", None)
                 self._current_compress_store_ids_by_message_id = {
                     id(msg): sid for msg, sid in chunk
