@@ -108,12 +108,14 @@ def test_disabled_status_is_zero_counts_and_read_only(tmp_path):
 def test_enabled_status_without_tables_is_zero_counts(tmp_path):
     engine = _make_engine(tmp_path, enabled=True)
     try:
+        # Bind recovery creates the feature tables on the enabled path
+        # (ABC-2); status itself stays read-only and reports zero counts.
+        assert "compaction_batches" in _tables(engine)
         status = engine.get_async_compaction_status()
         assert status["enabled"] is True
         assert status["worker_enabled"] is True
         assert status["pending_batches"] == 0
         assert status["prepared_batches"] == 0
-        assert "compaction_batches" not in _tables(engine)
     finally:
         engine.shutdown()
 
@@ -218,14 +220,5 @@ def test_prepare_stub_returns_none_when_disabled(tmp_path):
     engine = _make_engine(tmp_path, enabled=False)
     try:
         assert engine.prepare_background_compaction_once([]) is None
-    finally:
-        engine.shutdown()
-
-
-def test_prepare_stub_raises_until_preparer_lands(tmp_path):
-    engine = _make_engine(tmp_path, enabled=True)
-    try:
-        with pytest.raises(NotImplementedError):
-            engine.prepare_background_compaction_once([])
     finally:
         engine.shutdown()

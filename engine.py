@@ -3229,6 +3229,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         self._schedule_ingest_cursor_reconciliation()
         self._log_session_filter_diagnostics()
+        self._recover_async_compaction_on_bind()
 
     def _session_end_matches_current_store_prefix(
         self,
