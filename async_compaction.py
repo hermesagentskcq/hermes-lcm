@@ -1,10 +1,10 @@
 """Async/background compaction (opt-in) — engine mixin.
 
-Implements the design in ``docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md``.
-This module owns the diagnostics surface (U-AB-2): ``get_async_compaction_status``
-and the doctor anomaly scan. Preparation (U-AB-3), promotion (U-AB-4) and the
-worker scheduler (U-AB-5) land in later units; ``prepare_background_compaction_once``
-carries the ABC-1 disabled guard until the preparer exists.
+Implements the design in ``docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md``:
+diagnostics (``get_async_compaction_status`` / doctor anomalies),
+preparation (``prepare_background_compaction_once``), atomic promotion
+(``promote_prepared_compaction``), the worker scheduler, sealed-parent
+condensation, and per-chunk side work.
 
 Diagnostics reads are strictly read-only: they never create the feature
 tables, so a disabled install stays at ``schema_version`` 5 with zero
@@ -71,22 +71,44 @@ class PromotionResult:
 class _AsyncCompactionScheduler:
     """Process-wide, owner-keyed prep scheduler (rollup-scheduler pattern).
 
-    A single daemon worker runs jobs sequentially, so the process-wide
-    ``max_concurrent`` cap is always honoured (default 1). A key already
-    queued is deduplicated; a key requested while active gets at most one
-    follow-up pass. Triggers never summarize inline.
+    A worker pool bounded by the configured ``max_concurrent`` cap runs
+    jobs; keys are deduplicated while queued, and a key requested while
+    active gets at most one follow-up pass. Triggers never summarize
+    inline. ``cancel_owner`` drops queued work and flags the owner's
+    active job so its prep loop returns the batch to ``pending`` between
+    chunks instead of running to completion.
     """
 
     def __init__(self, max_pending_jobs: int = 64) -> None:
         self._condition = threading.Condition()
         self._max_pending_jobs = max(1, int(max_pending_jobs))
+        self._max_workers = 1
+        self._workers: set[threading.Thread] = set()
         self._jobs: deque[Tuple[Tuple[str, str], Callable[[], None]]] = deque()
         self._queued_keys: set[Tuple[str, str]] = set()
         self._active_keys: set[Tuple[str, str]] = set()
         self._follow_up: Dict[Tuple[str, str], Callable[[], None]] = {}
         self._owned_keys: Dict[object, set[Tuple[str, str]]] = {}
         self._key_owners: Dict[Tuple[str, str], set[object]] = {}
-        self._worker: Optional[threading.Thread] = None
+        self._cancelled_owners: set[object] = set()
+
+    def configure_max_workers(self, max_workers: int) -> None:
+        with self._condition:
+            self._max_workers = max(1, int(max_workers))
+            self._ensure_workers_locked()
+            self._condition.notify_all()
+
+    def is_cancelled(self, owner) -> bool:
+        with self._condition:
+            return owner in self._cancelled_owners
+
+    def _ensure_workers_locked(self) -> None:
+        while self._jobs and len(self._workers) < self._max_workers:
+            worker = threading.Thread(
+                target=self._run, name="lcm-async-background-compaction", daemon=True
+            )
+            self._workers.add(worker)
+            worker.start()
 
     def _track_owner_locked(self, key, owner) -> None:
         if owner is None:
@@ -107,6 +129,8 @@ class _AsyncCompactionScheduler:
 
     def schedule(self, key, job, *, owner=None) -> bool:
         with self._condition:
+            if owner is not None:
+                self._cancelled_owners.discard(owner)
             if key in self._queued_keys:
                 self._track_owner_locked(key, owner)
                 return True
@@ -118,15 +142,10 @@ class _AsyncCompactionScheduler:
             if len(self._jobs) >= self._max_pending_jobs:
                 logger.warning("async background compaction queue full; deferring %s", key)
                 return False
-            if self._worker is None or not self._worker.is_alive():
-                worker = threading.Thread(
-                    target=self._run, name="lcm-async-background-compaction", daemon=True
-                )
-                worker.start()
-                self._worker = worker
             self._jobs.append((key, job))
             self._queued_keys.add(key)
             self._track_owner_locked(key, owner)
+            self._ensure_workers_locked()
             self._condition.notify_all()
             return True
 
@@ -144,8 +163,11 @@ class _AsyncCompactionScheduler:
             return True
 
     def cancel_owner(self, owner) -> None:
-        """Drop queued (not yet started) jobs owned by ``owner``."""
+        """Drop queued (not yet started) jobs owned by ``owner`` and flag
+        its active job cancelled so the prep loop stops between chunks."""
         with self._condition:
+            if owner is not None:
+                self._cancelled_owners.add(owner)
             keys = set(self._owned_keys.get(owner, ()))
             self._jobs = deque(
                 (key, job) for key, job in self._jobs if key not in keys
@@ -307,8 +329,7 @@ class AsyncCompactionMixin:
         """Async health anomalies for lcm_doctor (spec section 3.8, OI-AB-8).
 
         Warn-only by construction: callers must never turn these into a
-        ``fail``. The live-fingerprint mismatch check lands with promotion
-        (U-AB-4), which owns fingerprint computation.
+        ``fail``.
         """
         if not self._async_compaction_enabled():
             return []
@@ -327,8 +348,10 @@ class AsyncCompactionMixin:
             anomalies: List[str] = []
             row = conn.execute(
                 "SELECT COUNT(*) FROM compaction_batches "
-                "WHERE state = 'preparing' AND created_at < ?",
-                (now - timeout,),
+                "WHERE state = 'preparing' AND ("
+                "(lease_expires_at IS NOT NULL AND lease_expires_at < ?) "
+                "OR (lease_expires_at IS NULL AND created_at < ?))",
+                (now, now - timeout),
             ).fetchone()
             if row and row[0]:
                 anomalies.append(
@@ -344,6 +367,25 @@ class AsyncCompactionMixin:
                 anomalies.append(
                     f"{row[0]} failed batch(es) past backoff with no retry scheduled"
                 )
+            # Ready batches whose live fingerprint no longer matches are
+            # stale: promotion will reject them, so surface it as a warn.
+            for batch_row in conn.execute(
+                "SELECT batch_id, policy_fingerprint, summary_route_fingerprint "
+                "FROM compaction_batches WHERE state = 'ready'"
+            ).fetchall():
+                depth_row = conn.execute(
+                    "SELECT COUNT(*) FROM pending_summary_nodes "
+                    "WHERE batch_id = ? AND depth > 0",
+                    (batch_row[0],),
+                ).fetchone()
+                if self._async_compaction_policy_fingerprint(
+                    include_depth0_only=not bool(depth_row and depth_row[0])
+                ) != batch_row[1] or (
+                    self._async_compaction_route_fingerprint() != batch_row[2]
+                ):
+                    anomalies.append(
+                        f"ready batch {batch_row[0]} fingerprint no longer matches live config"
+                    )
             row = conn.execute(
                 "SELECT COUNT(*) FROM pending_summary_nodes AS p "
                 "LEFT JOIN compaction_batches AS b ON b.batch_id = p.batch_id "
@@ -434,14 +476,30 @@ class AsyncCompactionMixin:
             json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
 
+    @staticmethod
+    def _async_compaction_parse_route(model: Any) -> Optional[Dict[str, str]]:
+        """Split a ``provider:model`` / ``provider/model`` route when present."""
+        text = str(model or "").strip()
+        for separator in (":", "/"):
+            if separator in text:
+                provider, _, rest = text.partition(separator)
+                if provider and rest:
+                    return {"provider": provider, "model": rest}
+        return None
+
     def _async_compaction_route_fingerprint(self) -> str:
         """Hash the effective summarizer contract (§3.4). Timeout excluded."""
+        model = getattr(self._config, "summary_model", "") or ""
+        parsed = self._async_compaction_parse_route(model)
         payload = {
             "protocol": "async_compaction_protocol_v1",
-            "summary_model": getattr(self._config, "summary_model", "") or "",
+            # Key on the parsed route when the model carries a provider
+            # prefix so separator-only spellings fingerprint identically.
+            "summary_model": parsed["model"] if parsed else model,
             "summary_fallback_models": list(
                 getattr(self._config, "summary_fallback_models", []) or []
             ),
+            "parsed_route": parsed,
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
@@ -502,7 +560,7 @@ class AsyncCompactionMixin:
         )
 
     def prepare_background_compaction_once(
-        self, messages, *, leave_state: Optional[str] = None
+        self, messages, *, eligible: Optional[List[Tuple[Dict[str, Any], int]]] = None
     ) -> Optional[BatchSummary]:
         """Prepare one leaf batch in the background, or return ``None``.
 
@@ -510,7 +568,9 @@ class AsyncCompactionMixin:
         stateless sessions return ``None`` and touch nothing. Enabled
         sessions claim (or resume) one batch and persist each completed
         leaf immediately into the pending tables — never canonical state
-        (ABC-3, ABC-7).
+        (ABC-3, ABC-7). ``eligible`` is a precomputed (message, store_id)
+        prefix from the trigger thread; when omitted it is computed here
+        from live state (manual callers only).
         """
         if not self._async_compaction_enabled():
             return None
@@ -557,7 +617,8 @@ class AsyncCompactionMixin:
                 )
             )
             # Reclaim expired preparing claims so a crashed worker's range
-            # can be resumed (ABC-8).
+            # can be resumed (ABC-8). Live-leased preparing rows are never
+            # taken over; the resumable query below excludes them.
             conn.execute(
                 "UPDATE compaction_batches SET state = 'pending', updated_at = ? "
                 "WHERE conversation_id = ? AND state = 'preparing' "
@@ -566,21 +627,50 @@ class AsyncCompactionMixin:
             )
             conn.commit()
 
+            # Resumable batches honour the retry backoff (§3.5(5)): a
+            # pending/failed batch whose next_retry_at is still in the
+            # future is not retried yet. Preparing rows are excluded here;
+            # expired ones were reclaimed above.
             resumable = conn.execute(
                 "SELECT * FROM compaction_batches WHERE conversation_id = ? "
-                "AND state IN ('pending', 'preparing') "
+                "AND state IN ('pending', 'failed') "
+                "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
                 "ORDER BY created_at ASC LIMIT 1",
-                (conversation_id,),
+                (conversation_id, now),
             ).fetchone()
 
             if resumable is not None:
-                batch_row = resumable
-                batch_id = batch_row["batch_id"]
-                # Resume: recompute chunking over the stored range using the
-                # stored leaf chunk size, then skip covered ranges.
-                eligible = self._async_compaction_eligible_prefix(
-                    messages, prep_frontier=batch_row["frontier_start_store_id"] - 1
+                batch_id = resumable["batch_id"]
+                # Atomic claim (ABC-8): the conditional update wins only if
+                # the batch is still claimable and its backoff has elapsed.
+                cursor = conn.execute(
+                    "UPDATE compaction_batches SET state = 'preparing', "
+                    "lease_expires_at = ?, updated_at = ? WHERE batch_id = ? "
+                    "AND state IN ('pending', 'failed') "
+                    "AND (next_retry_at IS NULL OR next_retry_at <= ?)",
+                    (now + stale_timeout, now, batch_id, now),
                 )
+                conn.commit()
+                if cursor.rowcount != 1:
+                    return None
+                batch_row = conn.execute(
+                    "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+                # Resume: recompute chunking over the stored range using the
+                # stored leaf chunk size, bounded to [start, end] (ABC-6),
+                # then skip covered ranges.
+                if eligible is not None:
+                    eligible = [
+                        pair for pair in eligible
+                        if int(batch_row["frontier_start_store_id"]) <= pair[1]
+                        <= int(batch_row["frontier_end_store_id"])
+                    ] or None
+                else:
+                    eligible = self._async_compaction_eligible_prefix(
+                        messages,
+                        prep_frontier=int(batch_row["frontier_start_store_id"]) - 1,
+                        upper_bound=int(batch_row["frontier_end_store_id"]),
+                    )
                 if eligible is None:
                     return self._async_compaction_batch_summary(batch_row)
                 chunks = self._async_compaction_split_chunks(
@@ -597,7 +687,7 @@ class AsyncCompactionMixin:
                     chunk for chunk in chunks
                     if tuple(sid for _msg, sid in chunk) not in covered
                 ]
-                if not pending_chunks and batch_row["prepared_leaf_count"] >= batch_row["expected_leaf_count"]:
+                if not pending_chunks and int(batch_row["prepared_leaf_count"]) == int(batch_row["expected_leaf_count"]):
                     conn.execute(
                         "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
                         (now, batch_id),
@@ -610,23 +700,39 @@ class AsyncCompactionMixin:
                         ).fetchone()
                     )
             else:
-                eligible = self._async_compaction_eligible_prefix(messages)
-                if eligible is None:
+                # ABC-6 monotonic prep frontier: never re-summarize a
+                # range covered by an active batch or already compacted.
+                # Applied to precomputed eligibility too, which may be
+                # stale by the time the worker runs.
+                frontier = 0
+                frontier_row = conn.execute(
+                    "SELECT current_frontier_store_id FROM lcm_lifecycle_state "
+                    "WHERE conversation_id = ? AND current_session_id = ?",
+                    (conversation_id, session_id),
+                ).fetchone()
+                if frontier_row:
+                    frontier = max(frontier, int(frontier_row[0]))
+                active_end = conn.execute(
+                    "SELECT MAX(frontier_end_store_id) FROM compaction_batches "
+                    "WHERE conversation_id = ? "
+                    "AND state IN ('pending', 'preparing', 'ready', 'promoting', 'failed')",
+                    (conversation_id,),
+                ).fetchone()
+                if active_end and active_end[0] is not None:
+                    frontier = max(frontier, int(active_end[0]))
+                if eligible is not None:
+                    eligible = [pair for pair in eligible if pair[1] > frontier] or None
+                else:
+                    eligible = self._async_compaction_eligible_prefix(
+                        messages, prep_frontier=frontier
+                    )
+                if not eligible:
                     return None
                 working_chunk = self._working_leaf_chunk_tokens(
                     count_messages_tokens([msg for msg, _sid in eligible])
                 )
                 chunks = self._async_compaction_split_chunks(eligible, working_chunk)
                 if not chunks:
-                    return None
-                active = conn.execute(
-                    "SELECT COUNT(*) FROM compaction_batches WHERE conversation_id = ? "
-                    "AND state IN ('pending', 'preparing', 'ready', 'promoting')",
-                    (conversation_id,),
-                ).fetchone()[0]
-                if active >= int(
-                    getattr(self._config, "async_background_compaction_max_batches", 2)
-                ):
                     return None
                 source_rows = self._async_compaction_source_rows(
                     conn, [sid for _msg, sid in eligible]
@@ -643,68 +749,119 @@ class AsyncCompactionMixin:
                 derivation = {
                     "focus_policy": self._FOCUS_POLICY,
                     "derivation": "chunk_plus_continuity",
-                    "derived_from_store_ids": [sid for _msg, sid in eligible[:1]],
+                    "derived_from_store_ids": [sid for _msg, sid in eligible],
                 }
                 batch_id = uuid.uuid4().hex
-                conn.execute(
-                    """
-                    INSERT INTO compaction_batches (
-                      batch_id, conversation_id, session_id, state,
-                      frontier_start_store_id, frontier_end_store_id,
-                      fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
-                      policy_fingerprint, summary_route_fingerprint,
-                      source_coverage_hash, expected_leaf_count, prepared_leaf_count,
-                      focus_topic, focus_derivation, lease_expires_at,
-                      created_at, updated_at
-                    ) VALUES (?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        batch_id, conversation_id, session_id,
-                        min(sid for _msg, sid in eligible),
-                        max(sid for _msg, sid in eligible),
-                        self._config.fresh_tail_count,
-                        self._config.fresh_tail_max_tokens,
-                        working_chunk,
-                        self._async_compaction_policy_fingerprint(),
-                        self._async_compaction_route_fingerprint(),
-                        coverage_hash,
-                        len(chunks),
-                        focus_topic,
-                        json.dumps(derivation),
-                        now + stale_timeout,
-                        now, now,
-                    ),
-                )
-                conn.commit()
+                # Atomic claim (ABC-8): the max_batches backpressure check
+                # and the batch insert share one write transaction.
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError:
+                    return None
+                try:
+                    active = conn.execute(
+                        "SELECT COUNT(*) FROM compaction_batches WHERE conversation_id = ? "
+                        "AND state IN ('pending', 'preparing', 'ready', 'promoting')",
+                        (conversation_id,),
+                    ).fetchone()[0]
+                    if active >= int(
+                        getattr(self._config, "async_background_compaction_max_batches", 2)
+                    ):
+                        conn.rollback()
+                        return None
+                    conn.execute(
+                        """
+                        INSERT INTO compaction_batches (
+                          batch_id, conversation_id, session_id, state,
+                          frontier_start_store_id, frontier_end_store_id,
+                          fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
+                          policy_fingerprint, summary_route_fingerprint,
+                          source_coverage_hash, expected_leaf_count, prepared_leaf_count,
+                          focus_topic, focus_derivation, lease_expires_at,
+                          created_at, updated_at
+                        ) VALUES (?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            batch_id, conversation_id, session_id,
+                            min(sid for _msg, sid in eligible),
+                            max(sid for _msg, sid in eligible),
+                            self._config.fresh_tail_count,
+                            self._config.fresh_tail_max_tokens,
+                            working_chunk,
+                            self._async_compaction_policy_fingerprint(),
+                            self._async_compaction_route_fingerprint(),
+                            coverage_hash,
+                            len(chunks),
+                            focus_topic,
+                            json.dumps(derivation),
+                            now + stale_timeout,
+                            now, now,
+                        ),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
                 batch_row = conn.execute(
                     "SELECT * FROM compaction_batches WHERE batch_id = ?",
                     (batch_id,),
                 ).fetchone()
                 pending_chunks = chunks
 
-            if leave_state == "preparing":
-                # Test hook: claim only, with an already-expired lease so a
-                # later bind recovery can reclaim the row as pending.
-                conn.execute(
-                    "UPDATE compaction_batches SET lease_expires_at = ? WHERE batch_id = ?",
-                    (now - 1, batch_id),
-                )
-                conn.commit()
-                return self._async_compaction_batch_summary(
-                    conn.execute(
-                        "SELECT * FROM compaction_batches WHERE batch_id = ?",
-                        (batch_id,),
-                    ).fetchone()
-                )
-
             focus_topic = batch_row["focus_topic"]
             previous_pending_id = None
+            previous_summary_text = ""
             failure_count = int(batch_row["failure_count"] or 0)
             last_error = None
             next_retry_at = None
             for chunk in pending_chunks:
+                # Shutdown cancellation (ABC-17): stop between chunks and
+                # hand the batch back as pending for a later pass.
+                if _ASYNC_COMPACTION_SCHEDULER.is_cancelled(
+                    getattr(self, "_async_compaction_owner", self)
+                ):
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'pending', updated_at = ? "
+                        "WHERE batch_id = ? AND state = 'preparing'",
+                        (time.time(), batch_id),
+                    )
+                    conn.commit()
+                    break
+                # Refresh the claim lease so a long prep is not reclaimed
+                # mid-flight (ABC-8).
+                conn.execute(
+                    "UPDATE compaction_batches SET lease_expires_at = ?, updated_at = ? "
+                    "WHERE batch_id = ? AND state = 'preparing'",
+                    (time.time() + stale_timeout, time.time(), batch_id),
+                )
+                conn.commit()
+                # ABC-14: yield immediately when the shared guard or
+                # circuit says no — pause with backoff, not a failure.
+                spend_guard = getattr(self, "_summary_spend_guard", None)
+                circuit_breaker = getattr(self, "_summary_circuit_breaker", None)
+                if (spend_guard is not None and not spend_guard.allows()) or (
+                    circuit_breaker is not None
+                    and not circuit_breaker.allows(self._config.summary_model)
+                ):
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'pending', "
+                        "next_retry_at = ?, updated_at = ? "
+                        "WHERE batch_id = ? AND state = 'preparing'",
+                        (time.time() + backoff, time.time(), batch_id),
+                    )
+                    conn.commit()
+                    break
                 chunk_messages = [msg for msg, _sid in chunk]
                 chunk_store_ids = sorted(sid for _msg, sid in chunk)
+                # Continuity (ABC-15): the previous pending leaf travels
+                # with this chunk as focus context, never as canonical state.
+                chunk_focus = focus_topic
+                if previous_summary_text:
+                    chunk_focus = (
+                        f"{focus_topic}\nContinuity: {previous_summary_text[:500]}"
+                        if focus_topic
+                        else f"Continuity: {previous_summary_text[:500]}"
+                    )
                 # Side work (U-AB-7, section 3.9): best-effort extraction and
                 # assertion scheduling per chunk, reusing the foreground
                 # paths. Failure here never blocks preparation.
@@ -715,37 +872,29 @@ class AsyncCompactionMixin:
                         self._schedule_pre_compaction_assertions(chunk_messages)
                 except Exception:
                     logger.exception("async background compaction side work failed; continuing prep")
-                previous_map = getattr(self, "_current_compress_store_ids_by_message_id", None)
-                self._current_compress_store_ids_by_message_id = {
-                    id(msg): sid for msg, sid in chunk
-                }
                 try:
                     _attempted, _source_tokens, summary_text, _level, _attempts = (
                         self._summarize_leaf_chunk_with_rescue(
-                            chunk_messages, focus_topic=focus_topic
+                            chunk_messages,
+                            focus_topic=chunk_focus,
+                            store_id_map={id(msg): sid for msg, sid in chunk},
                         )
                     )
                 except Exception as exc:
+                    # §3.5(5): one failure stops this pass; the batch
+                    # returns to pending with backoff (or failed at 3
+                    # consecutive failures). Never continue past a failure.
                     failure_count += 1
                     last_error = str(exc)[:200]
                     next_retry_at = time.time() + backoff
+                    new_state = "failed" if failure_count >= 3 else "pending"
                     conn.execute(
-                        "UPDATE compaction_batches SET failure_count = ?, "
+                        "UPDATE compaction_batches SET state = ?, failure_count = ?, "
                         "last_error = ?, next_retry_at = ?, updated_at = ? WHERE batch_id = ?",
-                        (failure_count, last_error, next_retry_at, time.time(), batch_id),
+                        (new_state, failure_count, last_error, next_retry_at, time.time(), batch_id),
                     )
                     conn.commit()
-                    if failure_count >= 3:
-                        conn.execute(
-                            "UPDATE compaction_batches SET state = 'failed', updated_at = ? "
-                            "WHERE batch_id = ?",
-                            (time.time(), batch_id),
-                        )
-                        conn.commit()
-                        break
-                    continue
-                finally:
-                    self._current_compress_store_ids_by_message_id = previous_map
+                    break
 
                 source_rows = self._async_compaction_source_rows(conn, chunk_store_ids)
                 identity_hashes = [
@@ -785,11 +934,12 @@ class AsyncCompactionMixin:
                     "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
                 ).fetchone()
                 previous_pending_id = pending_id
+                previous_summary_text = summary_text
 
             final_row = conn.execute(
                 "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()
-            if final_row["state"] != "failed" and int(final_row["prepared_leaf_count"]) >= int(final_row["expected_leaf_count"]):
+            if final_row["state"] == "preparing" and int(final_row["prepared_leaf_count"]) == int(final_row["expected_leaf_count"]):
                 # Leaves complete: try sealed (complete-fanin) parent prep.
                 # Parents are bonus work — a failure leaves the batch
                 # leaf-only ready.
@@ -855,6 +1005,15 @@ class AsyncCompactionMixin:
         config = self._config
         fanin = max(1, int(config.condensation_fanin))
         if fanin < 2 or int(config.incremental_max_depth) == 0:
+            return False
+        # ABC-14: never condense on a tripped shared guard/circuit; the
+        # batch stays leaf-only ready.
+        spend_guard = getattr(self, "_summary_spend_guard", None)
+        circuit_breaker = getattr(self, "_summary_circuit_breaker", None)
+        if (spend_guard is not None and not spend_guard.allows()) or (
+            circuit_breaker is not None
+            and not circuit_breaker.allows(config.summary_model)
+        ):
             return False
         upper = int(config.incremental_max_depth) if int(config.incremental_max_depth) > 0 else 1
         added_any = False
@@ -950,11 +1109,16 @@ class AsyncCompactionMixin:
                 added_any = True
         return added_any
 
-    def _async_compaction_eligible_prefix(self, messages, *, prep_frontier: int = 0):
+    def _async_compaction_eligible_prefix(
+        self, messages, *, prep_frontier: int = 0, upper_bound: Optional[int] = None,
+        store_id_map: Optional[Dict[int, int]] = None,
+    ):
         """Messages outside the fresh tail, mapped to store ids, past the frontier.
 
         Returns ``None`` when the eligibility gate fails or no mapped
-        eligible message remains (spec section 3.5 step 2).
+        eligible message remains (spec section 3.5 step 2). ``upper_bound``
+        caps the range (resume only); ``store_id_map`` skips the live-store
+        id mapping when the caller precomputed it in the trigger thread.
         """
         eligible, _reason = self._leaf_compaction_candidate_status(messages)
         if not eligible:
@@ -963,7 +1127,11 @@ class AsyncCompactionMixin:
         anchor = self._leading_anchor_count(messages)
         if fresh_tail_start <= anchor:
             return None
-        id_map = self._get_store_id_map_for_messages(messages[anchor:])
+        id_map = (
+            store_id_map
+            if store_id_map is not None
+            else self._get_store_id_map_for_messages(messages[anchor:])
+        )
         pairs = []
         for msg in messages[anchor:fresh_tail_start]:
             store_id = id_map.get(id(msg))
@@ -972,6 +1140,8 @@ class AsyncCompactionMixin:
             if getattr(self, "_compiled_ignore_message_patterns", None) and self._matches_ignore_message_patterns(msg):
                 continue
             if store_id <= prep_frontier:
+                continue
+            if upper_bound is not None and store_id > upper_bound:
                 continue
             pairs.append((msg, store_id))
         return pairs or None
@@ -1056,6 +1226,10 @@ class AsyncCompactionMixin:
             previous_row_factory = conn.row_factory
             conn.row_factory = sqlite3.Row
         try:
+            # ABC-1: a disabled flag must not even create the feature
+            # tables, so the enabled check precedes table creation.
+            if not self._async_compaction_enabled():
+                return PromotionResult(False, batch_id, "feature_disabled")
             from .db_bootstrap import ensure_async_compaction_tables
 
             ensure_async_compaction_tables(conn)
@@ -1110,6 +1284,15 @@ class AsyncCompactionMixin:
                 return PromotionResult(False, batch_id, reason)
 
             try:
+                # Re-check inside the write transaction: the batch must
+                # still hold the promoting claim taken above.
+                claimed = conn.execute(
+                    "SELECT state FROM compaction_batches WHERE batch_id = ?",
+                    (batch_id,),
+                ).fetchone()
+                if claimed is None or claimed[0] != "promoting":
+                    conn.rollback()
+                    return PromotionResult(False, batch_id, "batch_not_ready")
                 pending_rows = conn.execute(
                     "SELECT * FROM pending_summary_nodes WHERE batch_id = ? "
                     "ORDER BY source_range_start_store_id, source_range_end_store_id",
@@ -1117,8 +1300,6 @@ class AsyncCompactionMixin:
                 ).fetchall()
                 has_depth_gt_0 = any(row["depth"] > 0 for row in pending_rows)
 
-                if not self._async_compaction_enabled():
-                    return reject("feature_disabled")
                 if self._async_compaction_policy_fingerprint(
                     include_depth0_only=not has_depth_gt_0
                 ) != batch["policy_fingerprint"]:
@@ -1270,8 +1451,6 @@ class AsyncCompactionMixin:
                         ),
                     )
                     pending_to_node[row["pending_id"]] = cursor.lastrowid
-                if getattr(self, "_async_compaction_publish_failure_hook", None) == "after_canonical_insert":
-                    raise RuntimeError("injected async promotion failure")
                 conn.execute(
                     "UPDATE lcm_lifecycle_state "
                     "SET current_frontier_store_id = MAX(current_frontier_store_id, ?), "
@@ -1283,11 +1462,15 @@ class AsyncCompactionMixin:
                     "promoted_at = ?, updated_at = ? WHERE batch_id = ?",
                     (time.time(), time.time(), batch_id),
                 )
+                # Supersede only strictly older pending/ready batches in
+                # this conversation — a newer ready batch must survive
+                # promotion of an older one.
                 conn.execute(
                     "UPDATE compaction_batches SET state = 'superseded', updated_at = ? "
                     "WHERE conversation_id = ? AND batch_id != ? "
-                    "AND state IN ('pending', 'preparing', 'ready')",
-                    (time.time(), conversation_id, batch_id),
+                    "AND state IN ('pending', 'ready') "
+                    "AND frontier_start_store_id < ?",
+                    (time.time(), conversation_id, batch_id, int(batch["frontier_start_store_id"])),
                 )
                 conn.commit()
             except Exception:
@@ -1356,7 +1539,12 @@ class AsyncCompactionMixin:
         )
 
     def _schedule_async_compaction(self, snapshot) -> None:
-        """Enqueue one prep pass; never summarize inline (OI-AB-1)."""
+        """Enqueue one prep pass; never summarize inline (OI-AB-1).
+
+        Eligibility and the store-id mapping are computed here, in the
+        trigger thread, so the worker only touches private connections
+        and the immutable snapshot (ABC-16).
+        """
         if not self._async_compaction_enabled() or not self._async_compaction_worker_enabled():
             return
         if getattr(self, "current_session_ignored", False):
@@ -1370,20 +1558,29 @@ class AsyncCompactionMixin:
         session_id = getattr(self, "current_session_id", None)
         if not conversation_id or not session_id:
             return
-        snapshot_copy = list(snapshot) if snapshot is not None else None
+        messages = snapshot
+        if messages is None:
+            messages = self._store.get_session_messages_after(
+                session_id, after_store_id=0
+            )
+        if not messages:
+            return
+        eligible = self._async_compaction_eligible_prefix(messages)
+        if eligible is None:
+            return
+        snapshot_copy = list(messages)
 
         def _job() -> None:
             try:
-                messages = snapshot_copy
-                if messages is None:
-                    messages = self._store.get_session_messages_after(
-                        session_id, after_store_id=0
-                    )
-                if messages:
-                    self.prepare_background_compaction_once(messages)
+                self.prepare_background_compaction_once(
+                    snapshot_copy, eligible=eligible
+                )
             finally:
                 self._prune_async_compaction_retention()
 
+        _ASYNC_COMPACTION_SCHEDULER.configure_max_workers(
+            int(getattr(self._config, "async_background_compaction_max_concurrent", 1))
+        )
         _ASYNC_COMPACTION_SCHEDULER.schedule(
             (conversation_id, session_id),
             _job,

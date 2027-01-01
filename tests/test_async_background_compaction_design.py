@@ -13,6 +13,22 @@ import pytest
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
 
+
+@pytest.fixture(autouse=True)
+def _healthy_summarizer(monkeypatch):
+    """Deterministic success for promotion-path tests.
+
+    Tests that exercise failure/backoff install their own
+    ``summarize_with_escalation`` patch, which overrides this one.
+    Without it, the real escalation path opens the shared circuit
+    breaker after two provider failures and prep correctly pauses
+    (ABC-14) instead of completing via L3 fallback.
+    """
+    monkeypatch.setattr(
+        "hermes_lcm.engine.summarize_with_escalation",
+        lambda **kwargs: ("prepared summary", 0),
+    )
+
 def _engine(tmp_path, *, session_id="async-session", conversation_id="async-conversation"):
     config = LCMConfig(
         database_path=str(tmp_path / f"{session_id}.db"),
@@ -216,11 +232,17 @@ def test_summary_failure_backoff_does_not_wedge_foreground_compaction(tmp_path, 
         messages = _messages()
         engine.ingest(messages)
 
+        # §3.5(5): one failure returns the batch to pending with backoff;
+        # three consecutive failures mark it failed. Drive three attempts
+        # with the backoff zeroed so each is claimable immediately.
+        engine._config.async_background_compaction_retry_backoff_seconds = 0
         monkeypatch.setattr(
             "hermes_lcm.engine.summarize_with_escalation",
             lambda **kwargs: (_ for _ in ()).throw(RuntimeError("summary spend backoff open")),
         )
-        batch = engine.prepare_background_compaction_once(messages)
+        batch = None
+        for _ in range(3):
+            batch = engine.prepare_background_compaction_once(messages)
         assert batch.state == "failed"
         assert engine.get_async_compaction_status()["failed_batches"] == 1
 
@@ -236,7 +258,7 @@ def test_summary_failure_backoff_does_not_wedge_foreground_compaction(tmp_path, 
         engine.shutdown()
 
 
-def test_restart_recovers_or_discards_pending_batches_safely(tmp_path):
+def test_restart_recovers_or_discards_pending_batches_safely(tmp_path, monkeypatch):
     """Given pending/preparing rows at shutdown, restart never treats them as canonical."""
     db_path = tmp_path / "restart.db"
     config = LCMConfig(database_path=str(db_path), fresh_tail_count=2, leaf_chunk_tokens=20)
@@ -247,8 +269,14 @@ def test_restart_recovers_or_discards_pending_batches_safely(tmp_path):
     messages = _messages()
     try:
         engine.ingest(messages)
-        batch = engine.prepare_background_compaction_once(messages, leave_state="preparing")
-        assert batch.state == "preparing"
+        # Force one failing prep pass so a real pending batch exists
+        # without any test hook.
+        monkeypatch.setattr(
+            "hermes_lcm.engine.summarize_with_escalation",
+            lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "pending"
     finally:
         engine.shutdown()
 
@@ -288,7 +316,7 @@ def test_successful_atomic_promotion_is_all_or_nothing(tmp_path):
         engine.shutdown()
 
 
-def test_atomic_promotion_rolls_back_partial_publish_failure(tmp_path):
+def test_atomic_promotion_rolls_back_partial_publish_failure(tmp_path, monkeypatch):
     """Given a mid-promotion failure, no canonical node/frontier/batch half-state remains."""
     engine = _engine(tmp_path)
     try:
@@ -296,8 +324,18 @@ def test_atomic_promotion_rolls_back_partial_publish_failure(tmp_path):
         engine.ingest(messages)
         batch = engine.prepare_background_compaction_once(messages)
         old_frontier = engine.get_status()["lifecycle"]["current_frontier_store_id"]
-        engine._async_compaction_publish_failure_hook = "after_canonical_insert"
+        # Inject a mid-publish failure by making count_tokens raise on the
+        # second canonical insert, after the first node is inserted.
+        real_count_tokens = __import__("hermes_lcm.async_compaction", fromlist=["count_tokens"]).count_tokens
+        calls = {"n": 0}
 
+        def flaky_count_tokens(text, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise RuntimeError("injected async promotion failure")
+            return real_count_tokens(text, *args, **kwargs)
+
+        monkeypatch.setattr("hermes_lcm.async_compaction.count_tokens", flaky_count_tokens)
         with pytest.raises(RuntimeError, match="injected async promotion failure"):
             engine.promote_prepared_compaction(batch.batch_id, messages)
 

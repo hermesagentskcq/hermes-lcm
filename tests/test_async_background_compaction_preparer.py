@@ -115,7 +115,11 @@ def test_prepare_returns_none_when_no_eligible_backlog(tmp_path, healthy_summari
 
 
 def test_prepare_resume_does_not_re_summarize_completed_leaves(tmp_path, monkeypatch):
-    engine = _engine(tmp_path, incremental_max_depth=0)
+    engine = _engine(
+        tmp_path,
+        incremental_max_depth=0,
+        async_background_compaction_retry_backoff_seconds=0,
+    )
     try:
         messages = _messages()
         engine.ingest(messages)
@@ -134,9 +138,11 @@ def test_prepare_resume_does_not_re_summarize_completed_leaves(tmp_path, monkeyp
             return (f"leaf summary {calls['ok']}", 0)
 
         monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", flaky)
+        # §3.5(5): the failure stops the pass; the batch returns to
+        # pending with one leaf persisted.
         first = engine.prepare_background_compaction_once(messages)
-        assert first.state != "ready"
-        assert first.prepared_leaf_count == first.expected_leaf_count - 1
+        assert first.state == "pending"
+        assert first.prepared_leaf_count == 1
 
         second = engine.prepare_background_compaction_once(messages)
         assert second.batch_id == first.batch_id
@@ -148,26 +154,53 @@ def test_prepare_resume_does_not_re_summarize_completed_leaves(tmp_path, monkeyp
         engine.shutdown()
 
 
-def test_prepare_claim_with_leave_state_preparing_is_reclaimable(tmp_path, healthy_summarizer):
+def test_prepare_claim_with_expired_lease_is_reclaimable(tmp_path, healthy_summarizer):
     engine = _engine(tmp_path)
     try:
+        from hermes_lcm.db_bootstrap import ensure_async_compaction_tables
+
         messages = _messages()
         engine.ingest(messages)
-        batch = engine.prepare_background_compaction_once(messages, leave_state="preparing")
-
-        assert batch.state == "preparing"
-        assert batch.prepared_leaf_count == 0
+        conn = engine._store.connection
+        ensure_async_compaction_tables(conn)
+        eligible = engine._async_compaction_eligible_prefix(messages)
+        assert eligible
+        conn.execute(
+            """
+            INSERT INTO compaction_batches (
+              batch_id, conversation_id, session_id, state,
+              frontier_start_store_id, frontier_end_store_id,
+              fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
+              policy_fingerprint, summary_route_fingerprint,
+              source_coverage_hash, expected_leaf_count, prepared_leaf_count,
+              lease_expires_at, created_at, updated_at
+            ) VALUES (?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (
+                "expired-lease-batch", engine.current_conversation_id,
+                engine.current_session_id,
+                min(sid for _m, sid in eligible), max(sid for _m, sid in eligible),
+                engine._config.fresh_tail_count, engine._config.fresh_tail_max_tokens,
+                20, "fp", "rf", "cov", len(engine._async_compaction_split_chunks(eligible, 20)),
+                time.time() - 1, time.time(), time.time(),
+            ),
+        )
+        conn.commit()
         assert healthy_summarizer == []
-        # A normal call resumes the claimed batch and completes it.
+
+        # The expired lease is reclaimed and the claimed range completes.
         resumed = engine.prepare_background_compaction_once(messages)
-        assert resumed.batch_id == batch.batch_id
+        assert resumed.batch_id == "expired-lease-batch"
         assert resumed.state == "ready"
     finally:
         engine.shutdown()
 
 
 def test_summary_failure_backoff_marks_failed(tmp_path, monkeypatch):
-    engine = _engine(tmp_path)
+    engine = _engine(
+        tmp_path,
+        async_background_compaction_retry_backoff_seconds=0,
+    )
     try:
         messages = _messages()
         engine.ingest(messages)
@@ -176,7 +209,10 @@ def test_summary_failure_backoff_marks_failed(tmp_path, monkeypatch):
             raise RuntimeError("summary spend backoff open")
 
         monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", boom)
-        batch = engine.prepare_background_compaction_once(messages)
+        # §3.5(5): three consecutive failures mark the batch failed.
+        batch = None
+        for _ in range(3):
+            batch = engine.prepare_background_compaction_once(messages)
 
         assert batch.state == "failed"
         assert engine.get_async_compaction_status()["failed_batches"] == 1
@@ -186,7 +222,7 @@ def test_summary_failure_backoff_marks_failed(tmp_path, monkeypatch):
         ).fetchone()
         assert row[0] >= 3
         assert "backoff" in row[1]
-        assert row[2] > time.time()
+        assert row[2] > time.time() - 60
     finally:
         engine.shutdown()
 

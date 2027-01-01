@@ -51,7 +51,8 @@ def _make_engine(tmp_path, *, enabled: bool, name: str = "diag"):
     return engine
 
 
-def _seed_batch(conn, batch_id, state, *, created_at=None, last_error=None, rejected_reason=None):
+def _seed_batch(conn, batch_id, state, *, created_at=None, last_error=None, rejected_reason=None,
+                policy_fingerprint="policy", summary_route_fingerprint="route"):
     now = time.time() if created_at is None else created_at
     conn.execute(
         """
@@ -62,10 +63,11 @@ def _seed_batch(conn, batch_id, state, *, created_at=None, last_error=None, reje
           policy_fingerprint, summary_route_fingerprint, source_coverage_hash,
           expected_leaf_count, prepared_leaf_count,
           created_at, updated_at, last_error, rejected_reason
-        ) VALUES (?, ?, ?, ?, 1, 10, 2, 0, 20, 'policy', 'route', 'coverage',
+        ) VALUES (?, ?, ?, ?, 1, 10, 2, 0, 20, ?, ?, 'coverage',
                   2, 2, ?, ?, ?, ?)
         """,
-        (batch_id, "diag-conversation", "diag-session", state, now, now, last_error, rejected_reason),
+        (batch_id, "diag-conversation", "diag-session", state,
+         policy_fingerprint, summary_route_fingerprint, now, now, last_error, rejected_reason),
     )
 
 
@@ -188,7 +190,12 @@ def test_doctor_passes_when_enabled_and_healthy(tmp_path):
     try:
         conn = engine._store.connection
         ensure_async_compaction_tables(conn)
-        _seed_batch(conn, "b-ready", "ready")
+        # A healthy ready batch carries live fingerprints (3.8).
+        _seed_batch(
+            conn, "b-ready", "ready",
+            policy_fingerprint=engine._async_compaction_policy_fingerprint(),
+            summary_route_fingerprint=engine._async_compaction_route_fingerprint(),
+        )
         conn.commit()
         doctor = json.loads(engine.handle_tool_call("lcm_doctor", {}))
         checks = [c for c in doctor["checks"] if c["check"].startswith("async_compaction")]

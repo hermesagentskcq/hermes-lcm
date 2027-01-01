@@ -1945,19 +1945,25 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         initial_chunk: List[Dict[str, Any]],
         focus_topic: Optional[str] = None,
         deadline: Optional[float] = None,
+        store_id_map: Optional[Dict[int, int]] = None,
     ) -> tuple[List[Dict[str, Any]], int, str, int, int]:
         attempt_chunk = list(initial_chunk)
         max_attempts = 3
         attempt_number = 0
+        id_to_store_id = (
+            store_id_map
+            if store_id_map is not None
+            else self._current_compress_store_ids_by_message_id
+        )
 
         while attempt_chunk and attempt_number < max_attempts:
             attempt_number += 1
             source_tokens = count_messages_tokens(attempt_chunk)
             serialized = self._serialize_messages(attempt_chunk)
             source_store_ids = sorted(dict.fromkeys(
-                self._current_compress_store_ids_by_message_id[id(message)]
+                id_to_store_id[id(message)]
                 for message in attempt_chunk
-                if id(message) in self._current_compress_store_ids_by_message_id
+                if id(message) in id_to_store_id
             ))
             token_budget = max(2000, int(source_tokens * 0.20))
             token_budget = min(token_budget, 12000)
