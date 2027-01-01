@@ -1567,6 +1567,47 @@ def verify_embedding_schema(conn: sqlite3.Connection) -> list[str]:
     return sorted(set(errors))
 
 
+def ensure_async_compaction_tables(conn: sqlite3.Connection) -> None:
+    """Lazily create the opt-in async/background compaction feature tables.
+
+    Additive and idempotent, following the temporal-rollup pattern: these
+    tables are NOT part of the core numeric ``schema_version`` migration,
+    so a disabled install never creates them and stays readable by a build
+    without the feature. Call only on the enabled path (ABC-1, ABC-2).
+    Pending rows here are non-canonical prepared summaries; canonical
+    publication happens only inside the promotion transaction.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS compaction_batches (
+          batch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('pending','preparing','ready','promoting','promoted','rejected','failed','superseded')),
+          frontier_start_store_id INTEGER NOT NULL, frontier_end_store_id INTEGER NOT NULL,
+          fresh_tail_count INTEGER NOT NULL, fresh_tail_max_tokens INTEGER NOT NULL, leaf_chunk_tokens INTEGER NOT NULL,
+          policy_fingerprint TEXT NOT NULL, summary_route_fingerprint TEXT NOT NULL, source_coverage_hash TEXT NOT NULL,
+          expected_leaf_count INTEGER NOT NULL, prepared_leaf_count INTEGER NOT NULL DEFAULT 0,
+          failure_count INTEGER NOT NULL DEFAULT 0, focus_topic TEXT, focus_derivation TEXT,
+          next_retry_at REAL, last_error TEXT, lease_expires_at REAL,
+          created_at REAL NOT NULL, updated_at REAL NOT NULL, promoted_at REAL, rejected_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_compaction_batches_conv_state ON compaction_batches(conversation_id, state, created_at);
+        CREATE INDEX IF NOT EXISTS idx_compaction_batches_session_state ON compaction_batches(session_id, state, created_at);
+        CREATE INDEX IF NOT EXISTS idx_compaction_batches_retry ON compaction_batches(next_retry_at, state);
+
+        CREATE TABLE IF NOT EXISTS pending_summary_nodes (
+          pending_id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES compaction_batches(batch_id),
+          conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0,
+          summary TEXT NOT NULL, token_count INTEGER NOT NULL, source_token_count INTEGER NOT NULL,
+          source_ids TEXT NOT NULL, source_identity_hashes TEXT NOT NULL,
+          source_range_start_store_id INTEGER NOT NULL, source_range_end_store_id INTEGER NOT NULL,
+          previous_pending_ids TEXT NOT NULL DEFAULT '[]',
+          created_at REAL NOT NULL, earliest_at REAL, latest_at REAL, expand_hint TEXT DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_summary_nodes_batch_range ON pending_summary_nodes(batch_id, source_range_start_store_id);
+        """
+    )
+
+
 def ensure_chunk_tables(conn: sqlite3.Connection) -> None:
     """Create the opt-in raw-history chunk tables idempotently.
 

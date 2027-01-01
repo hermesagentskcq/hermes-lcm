@@ -409,6 +409,12 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("rollup_aggregate_max_tokens", "LCM_ROLLUP_AGGREGATE_MAX_TOKENS", int),
     _EnvFieldSpec("rollup_builds_per_pass", "LCM_ROLLUP_BUILDS_PER_PASS", int),
     _EnvFieldSpec("rollup_maintenance_budget_ms", "LCM_ROLLUP_MAINTENANCE_BUDGET_MS", int),
+    _EnvFieldSpec("async_background_compaction_enabled", "LCM_ASYNC_BACKGROUND_COMPACTION_ENABLED", bool),
+    _EnvFieldSpec("async_background_compaction_worker_enabled", "LCM_ASYNC_BACKGROUND_COMPACTION_WORKER_ENABLED", bool),
+    _EnvFieldSpec("async_background_compaction_max_batches", "LCM_ASYNC_BACKGROUND_COMPACTION_MAX_BATCHES", int),
+    _EnvFieldSpec("async_background_compaction_max_concurrent", "LCM_ASYNC_BACKGROUND_COMPACTION_MAX_CONCURRENT", int),
+    _EnvFieldSpec("async_background_compaction_retry_backoff_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_RETRY_BACKOFF_SECONDS", int),
+    _EnvFieldSpec("async_background_compaction_stale_preparing_timeout_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_STALE_PREPARING_TIMEOUT_SECONDS", int),
 )
 
 _PARSER_BY_TYPE = {
@@ -768,6 +774,14 @@ class LCMConfig:
     # Best-effort wall-clock budget checked between builds. A slow summarizer
     # may finish its current build and leave later rollups lagging until a future pass.
     rollup_maintenance_budget_ms: int = 5_000
+
+    # -- Async/background compaction (opt-in; see docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md) ---
+    async_background_compaction_enabled: bool = False
+    async_background_compaction_worker_enabled: bool = False
+    async_background_compaction_max_batches: int = 2
+    async_background_compaction_max_concurrent: int = 1
+    async_background_compaction_retry_backoff_seconds: int = 300
+    async_background_compaction_stale_preparing_timeout_seconds: int = 900
 
     # -- Diagnostics ---
     # Field-level provenance for values loaded through from_env(). Manual
