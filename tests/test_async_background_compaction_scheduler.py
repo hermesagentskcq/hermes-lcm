@@ -1,0 +1,171 @@
+"""U-AB-5: worker scheduler — bind/ingest triggers, drain, shutdown, retention.
+
+Covers ABC-8, ABC-17, OI-AB-1, OI-AB-7.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from hermes_lcm.config import LCMConfig
+from hermes_lcm.db_bootstrap import ensure_async_compaction_tables
+from hermes_lcm.engine import LCMEngine
+
+
+def _engine(tmp_path, *, worker_enabled, name="sched"):
+    config = LCMConfig(
+        database_path=str(tmp_path / f"{name}.db"),
+        fresh_tail_count=2,
+        leaf_chunk_tokens=20,
+        context_threshold=0.10,
+    )
+    config.async_background_compaction_enabled = True
+    config.async_background_compaction_worker_enabled = worker_enabled
+    engine = LCMEngine(config=config)
+    engine.on_session_start(
+        f"{name}-session",
+        conversation_id=f"{name}-conversation",
+        platform="test",
+        context_length=1_000,
+    )
+    return engine
+
+
+def _messages(count=10, *, prefix="message"):
+    messages = [{"role": "system", "content": "system prompt"}]
+    for idx in range(count):
+        messages.append(
+            {
+                "role": "user" if idx % 2 == 0 else "assistant",
+                "content": f"{prefix} {idx} " + ("x " * 12),
+            }
+        )
+    return messages
+
+
+@pytest.fixture
+def healthy_summarizer(monkeypatch):
+    monkeypatch.setattr(
+        "hermes_lcm.engine.summarize_with_escalation",
+        lambda **kwargs: ("prepared summary", 0),
+    )
+
+
+def test_worker_disabled_ingest_schedules_nothing(tmp_path, healthy_summarizer):
+    engine = _engine(tmp_path, worker_enabled=False)
+    try:
+        engine.ingest(_messages())
+        assert engine.drain_async_compaction(timeout=2) is True
+        assert engine.get_async_compaction_status()["prepared_batches"] == 0
+    finally:
+        engine.shutdown()
+
+
+def test_worker_enabled_ingest_prepares_off_path(tmp_path, healthy_summarizer):
+    engine = _engine(tmp_path, worker_enabled=True)
+    try:
+        engine.ingest(_messages())
+        assert engine.drain_async_compaction(timeout=10) is True
+        assert engine.get_async_compaction_status()["prepared_batches"] == 1
+        assert engine._dag.get_session_node_count(engine.current_session_id) == 0
+    finally:
+        engine.shutdown()
+
+
+def test_worker_deduplicates_rapid_triggers(tmp_path, healthy_summarizer):
+    engine = _engine(tmp_path, worker_enabled=True)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        engine.ingest(messages)
+        engine.ingest(messages)
+        assert engine.drain_async_compaction(timeout=10) is True
+        status = engine.get_async_compaction_status()
+        assert status["prepared_batches"] == 1
+        assert status["pending_batches"] + status["preparing_batches"] == 0
+    finally:
+        engine.shutdown()
+
+
+def test_retention_prunes_old_terminal_batches_only(tmp_path):
+    engine = _engine(tmp_path, worker_enabled=False)
+    try:
+        conn = engine._store.connection
+        ensure_async_compaction_tables(conn)
+        now = time.time()
+        for idx in range(55):
+            conn.execute(
+                """
+                INSERT INTO compaction_batches (
+                  batch_id, conversation_id, session_id, state,
+                  frontier_start_store_id, frontier_end_store_id,
+                  fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
+                  policy_fingerprint, summary_route_fingerprint,
+                  source_coverage_hash, expected_leaf_count,
+                  created_at, updated_at
+                ) VALUES (?, 'sched-conversation', 'sched-session', 'superseded',
+                          1, 10, 2, 0, 20, 'p', 'r', 'c', 1, ?, ?)
+                """,
+                (f"old-{idx}", now - 100_000 + idx, now - 100_000 + idx),
+            )
+        # 55 recent superseded batches: the newest-50 cap keeps 50.
+        for idx in range(55):
+            conn.execute(
+                """
+                INSERT INTO compaction_batches (
+                  batch_id, conversation_id, session_id, state,
+                  frontier_start_store_id, frontier_end_store_id,
+                  fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
+                  policy_fingerprint, summary_route_fingerprint,
+                  source_coverage_hash, expected_leaf_count, created_at, updated_at
+                ) VALUES (?, 'sched-conversation', 'sched-session', 'superseded',
+                          1, 10, 2, 0, 20, 'p', 'r', 'c', 1, ?, ?)
+                """,
+                (f"recent-{idx}", now - 55 + idx, now - 55 + idx),
+            )
+        # Old failed batch: pruned by age. Recent pending batch: never pruned.
+        conn.execute(
+            """
+            INSERT INTO compaction_batches (
+              batch_id, conversation_id, session_id, state,
+              frontier_start_store_id, frontier_end_store_id,
+              fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
+              policy_fingerprint, summary_route_fingerprint,
+              source_coverage_hash, expected_leaf_count, created_at, updated_at
+            ) VALUES ('old-failed', 'sched-conversation', 'sched-session', 'failed',
+                      1, 10, 2, 0, 20, 'p', 'r', 'c', 1, ?, ?)
+            """,
+            (now - 100_000, now - 100_000),
+        )
+        conn.execute(
+            """
+            INSERT INTO compaction_batches (
+              batch_id, conversation_id, session_id, state,
+              frontier_start_store_id, frontier_end_store_id,
+              fresh_tail_count, fresh_tail_max_tokens, leaf_chunk_tokens,
+              policy_fingerprint, summary_route_fingerprint,
+              source_coverage_hash, expected_leaf_count, created_at, updated_at
+            ) VALUES ('fresh-pending', 'sched-conversation', 'sched-session', 'pending',
+                      1, 10, 2, 0, 20, 'p', 'r', 'c', 1, ?, ?)
+            """,
+            (now - 100_000, now - 100_000),
+        )
+        conn.commit()
+
+        engine._prune_async_compaction_retention()
+
+        remaining = {
+            row[0]
+            for row in conn.execute(
+                "SELECT batch_id FROM compaction_batches WHERE conversation_id = 'sched-conversation'"
+            ).fetchall()
+        }
+        assert "old-failed" not in remaining
+        assert "fresh-pending" in remaining
+        assert len(remaining) == 51  # newest 50 recent terminal + pending
+        assert "recent-0" not in remaining
+        assert "recent-54" in remaining
+    finally:
+        engine.shutdown()

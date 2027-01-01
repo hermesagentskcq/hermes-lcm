@@ -886,6 +886,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # The scheduler associates this identity only with outstanding work, so
         # diagnostic drains do not retain every historical session key forever.
         self._rollup_maintenance_owner = object()
+        self._async_compaction_owner = object()
 
     def clone_for_agent(self) -> "LCMEngine":
         """Return a fresh runtime engine for one AIAgent instance.
@@ -1889,6 +1890,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
                 self._ingest_messages(messages)
                 self._record_ingest_success()
+                self._schedule_async_compaction(messages)
                 self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
                 logger.debug(
                     "Per-turn ingest OK: session=%s msgs=%d cursor=%d",
@@ -3230,6 +3232,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._schedule_ingest_cursor_reconciliation()
         self._log_session_filter_diagnostics()
         self._recover_async_compaction_on_bind()
+        self._schedule_async_compaction(None)
 
     def _session_end_matches_current_store_prefix(
         self,
@@ -7580,6 +7583,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     # -- Lifecycle ---------------------------------------------------------
 
     def shutdown(self):
+        self._cancel_async_compaction_jobs()
         self._clear_session_end_evidence()
         self._unregister_active_engine_binding()
         if self._adaptive_retrieval is not None:

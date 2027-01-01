@@ -17,10 +17,12 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
@@ -64,6 +66,122 @@ class PromotionResult:
     reason: str  # "" on success; rejection reason otherwise
     promoted_leaf_count: int = 0
     promoted_node_count: int = 0  # leaves + sealed parents (Phase 2)
+
+
+class _AsyncCompactionScheduler:
+    """Process-wide, owner-keyed prep scheduler (rollup-scheduler pattern).
+
+    A single daemon worker runs jobs sequentially, so the process-wide
+    ``max_concurrent`` cap is always honoured (default 1). A key already
+    queued is deduplicated; a key requested while active gets at most one
+    follow-up pass. Triggers never summarize inline.
+    """
+
+    def __init__(self, max_pending_jobs: int = 64) -> None:
+        self._condition = threading.Condition()
+        self._max_pending_jobs = max(1, int(max_pending_jobs))
+        self._jobs: deque[Tuple[Tuple[str, str], Callable[[], None]]] = deque()
+        self._queued_keys: set[Tuple[str, str]] = set()
+        self._active_keys: set[Tuple[str, str]] = set()
+        self._follow_up: Dict[Tuple[str, str], Callable[[], None]] = {}
+        self._owned_keys: Dict[object, set[Tuple[str, str]]] = {}
+        self._key_owners: Dict[Tuple[str, str], set[object]] = {}
+        self._worker: Optional[threading.Thread] = None
+
+    def _track_owner_locked(self, key, owner) -> None:
+        if owner is None:
+            return
+        self._owned_keys.setdefault(owner, set()).add(key)
+        self._key_owners.setdefault(key, set()).add(owner)
+
+    def _release_key_owners_if_idle_locked(self, key) -> None:
+        if key in self._queued_keys or key in self._active_keys or key in self._follow_up:
+            return
+        for owner in self._key_owners.pop(key, set()):
+            owned = self._owned_keys.get(owner)
+            if owned is None:
+                continue
+            owned.discard(key)
+            if not owned:
+                self._owned_keys.pop(owner, None)
+
+    def schedule(self, key, job, *, owner=None) -> bool:
+        with self._condition:
+            if key in self._queued_keys:
+                self._track_owner_locked(key, owner)
+                return True
+            if key in self._active_keys:
+                self._follow_up[key] = job
+                self._track_owner_locked(key, owner)
+                self._condition.notify_all()
+                return True
+            if len(self._jobs) >= self._max_pending_jobs:
+                logger.warning("async background compaction queue full; deferring %s", key)
+                return False
+            if self._worker is None or not self._worker.is_alive():
+                worker = threading.Thread(
+                    target=self._run, name="lcm-async-background-compaction", daemon=True
+                )
+                worker.start()
+                self._worker = worker
+            self._jobs.append((key, job))
+            self._queued_keys.add(key)
+            self._track_owner_locked(key, owner)
+            self._condition.notify_all()
+            return True
+
+    def drain_owner(self, owner, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._condition:
+            while self._owned_keys.get(owner):
+                if deadline is None:
+                    self._condition.wait()
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+    def cancel_owner(self, owner) -> None:
+        """Drop queued (not yet started) jobs owned by ``owner``."""
+        with self._condition:
+            keys = set(self._owned_keys.get(owner, ()))
+            self._jobs = deque(
+                (key, job) for key, job in self._jobs if key not in keys
+            )
+            for key in keys:
+                self._queued_keys.discard(key)
+                self._follow_up.pop(key, None)
+                self._release_key_owners_if_idle_locked(key)
+            self._condition.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._jobs:
+                    self._condition.wait()
+                key, job = self._jobs.popleft()
+                self._queued_keys.discard(key)
+                self._active_keys.add(key)
+            while True:
+                try:
+                    job()
+                except Exception:
+                    logger.exception("async background compaction job failed for %s", key)
+                with self._condition:
+                    follow_up = self._follow_up.pop(key, None)
+                    if follow_up is not None:
+                        job = follow_up
+                        self._condition.notify_all()
+                        continue
+                    self._active_keys.discard(key)
+                    self._release_key_owners_if_idle_locked(key)
+                    self._condition.notify_all()
+                    break
+
+
+_ASYNC_COMPACTION_SCHEDULER = _AsyncCompactionScheduler()
 
 
 def async_compaction_zero_counts(*, enabled: bool = False, worker_enabled: bool = False) -> Dict[str, Any]:
@@ -1044,6 +1162,110 @@ class AsyncCompactionMixin:
             self.promote_prepared_compaction(row[0], messages)
         except Exception:
             logger.exception("async background compaction promotion failed; falling back")
+
+    # -- scheduler, triggers, retention (U-AB-5) ------------------------------
+
+    def _async_compaction_worker_enabled(self) -> bool:
+        return bool(
+            getattr(self._config, "async_background_compaction_worker_enabled", False)
+        )
+
+    def _schedule_async_compaction(self, snapshot) -> None:
+        """Enqueue one prep pass; never summarize inline (OI-AB-1)."""
+        if not self._async_compaction_enabled() or not self._async_compaction_worker_enabled():
+            return
+        if getattr(self, "current_session_ignored", False):
+            return
+        if getattr(self, "current_session_stateless", False):
+            return
+        bypass_check = getattr(self, "_bypasses_lcm_context_management", None)
+        if callable(bypass_check) and bypass_check():
+            return
+        conversation_id = getattr(self, "current_conversation_id", None)
+        session_id = getattr(self, "current_session_id", None)
+        if not conversation_id or not session_id:
+            return
+        snapshot_copy = list(snapshot) if snapshot is not None else None
+
+        def _job() -> None:
+            try:
+                messages = snapshot_copy
+                if messages is None:
+                    messages = self._store.get_session_messages_after(
+                        session_id, after_store_id=0
+                    )
+                if messages:
+                    self.prepare_background_compaction_once(messages)
+            finally:
+                self._prune_async_compaction_retention()
+
+        _ASYNC_COMPACTION_SCHEDULER.schedule(
+            (conversation_id, session_id),
+            _job,
+            owner=getattr(self, "_async_compaction_owner", self),
+        )
+
+    def drain_async_compaction(self, timeout: float | None = None) -> bool:
+        """Wait for prep jobs scheduled by this engine (mirrors drain_rollup_maintenance)."""
+        return _ASYNC_COMPACTION_SCHEDULER.drain_owner(
+            getattr(self, "_async_compaction_owner", self), timeout=timeout
+        )
+
+    def _cancel_async_compaction_jobs(self) -> None:
+        _ASYNC_COMPACTION_SCHEDULER.cancel_owner(
+            getattr(self, "_async_compaction_owner", self)
+        )
+
+    def _prune_async_compaction_retention(self) -> None:
+        """Prune terminal batches per OI-AB-7; never touch live batches."""
+        try:
+            private_conn = self._async_compaction_private_conn()
+            own_conn = private_conn is not None
+            conn = private_conn if own_conn else self._async_compaction_conn()
+            if conn is None:
+                return
+            try:
+                from .db_bootstrap import ensure_async_compaction_tables
+
+                ensure_async_compaction_tables(conn)
+                now = time.time()
+                cutoff = now - 24 * 3600
+                stale = conn.execute(
+                    "SELECT batch_id FROM compaction_batches "
+                    "WHERE state IN ('superseded', 'failed') AND created_at < ?",
+                    (cutoff,),
+                ).fetchall()
+                for (batch_id,) in stale:
+                    conn.execute(
+                        "DELETE FROM pending_summary_nodes WHERE batch_id = ?", (batch_id,)
+                    )
+                    conn.execute(
+                        "DELETE FROM compaction_batches WHERE batch_id = ?", (batch_id,)
+                    )
+                conversations = conn.execute(
+                    "SELECT DISTINCT conversation_id FROM compaction_batches "
+                    "WHERE state IN ('promoted', 'rejected', 'failed', 'superseded')"
+                ).fetchall()
+                for (conversation_id,) in conversations:
+                    excess = conn.execute(
+                        "SELECT batch_id FROM compaction_batches WHERE conversation_id = ? "
+                        "AND state IN ('promoted', 'rejected', 'failed', 'superseded') "
+                        "ORDER BY created_at DESC LIMIT -1 OFFSET 50",
+                        (conversation_id,),
+                    ).fetchall()
+                    for (batch_id,) in excess:
+                        conn.execute(
+                            "DELETE FROM pending_summary_nodes WHERE batch_id = ?", (batch_id,)
+                        )
+                        conn.execute(
+                            "DELETE FROM compaction_batches WHERE batch_id = ?", (batch_id,)
+                        )
+                conn.commit()
+            finally:
+                if own_conn and private_conn is not None:
+                    private_conn.close()
+        except Exception:
+            logger.exception("async background compaction retention prune failed")
 
     # -- recovery (U-AB-3 bind hook; spec section 3.6) -----------------------
 
