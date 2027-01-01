@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from .tokens import count_message_tokens, count_messages_tokens
+from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -737,6 +737,313 @@ class AsyncCompactionMixin:
             chunks.append(selected)
             remaining = remaining[len(selected):]
         return chunks
+
+    # -- promotion (U-AB-4) ---------------------------------------------------
+
+    def reject_prepared_compaction(self, batch_id: str, *, reason: str) -> bool:
+        """Mark a ready/pending batch rejected without touching canonical state."""
+        conn = self._async_compaction_conn()
+        if conn is None:
+            return False
+        try:
+            cursor = conn.execute(
+                "UPDATE compaction_batches SET state = 'rejected', "
+                "rejected_reason = ?, updated_at = ? WHERE batch_id = ? "
+                "AND state IN ('pending', 'preparing', 'ready', 'promoting')",
+                (reason, time.time(), batch_id),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        except Exception:
+            return False
+
+    def _async_compaction_promotion_connection(self):
+        """Private connection over the store DB.
+
+        The lifecycle frontier lives in the same database file as
+        ``summary_nodes`` (``LifecycleStateStore`` is constructed with the
+        store path), so one private connection spans the whole promotion
+        transaction (ABC-10). Returns ``(conn, own_conn)``; ``conn`` is
+        ``None`` when no file-backed database exists.
+        """
+        private_conn = self._async_compaction_private_conn()
+        if private_conn is not None:
+            return private_conn, True
+        conn = self._async_compaction_conn()
+        if conn is None:
+            return None, False
+        return conn, False
+
+    def promote_prepared_compaction(
+        self, batch_id: str, messages
+    ) -> PromotionResult:
+        """Atomically publish one ready batch, or reject it and fall back.
+
+        Implements ABC-9..ABC-13: a pre-transaction ``promoting`` claim
+        write, then exactly one ``BEGIN IMMEDIATE`` transaction (store DB
+        plus the attached state DB) that validates, inserts canonical
+        nodes, advances the lifecycle frontier, and transitions batch
+        states. Any validation failure marks the batch ``rejected`` inside
+        a transaction that inserts no canonical nodes.
+        """
+        conversation_id = getattr(self, "current_conversation_id", None)
+        session_id = getattr(self, "current_session_id", None)
+        if not conversation_id or not session_id:
+            return PromotionResult(False, batch_id, "batch_not_ready")
+
+        conn, own_conn = self._async_compaction_promotion_connection()
+        if conn is None:
+            return PromotionResult(False, batch_id, "promotion_busy")
+        previous_row_factory = None
+        if not own_conn:
+            previous_row_factory = conn.row_factory
+            conn.row_factory = sqlite3.Row
+        try:
+            from .db_bootstrap import ensure_async_compaction_tables
+
+            ensure_async_compaction_tables(conn)
+            batch = conn.execute(
+                "SELECT * FROM compaction_batches WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            if batch is None:
+                return PromotionResult(False, batch_id, "batch_not_found")
+            if batch["state"] == "promoted":
+                # Already published (e.g. by compress() promotion): the
+                # canonical nodes cover the sources, so re-promotion is an
+                # overlap, not a fresh claim (ABC-13).
+                return PromotionResult(False, batch_id, "canonical_source_overlap")
+            if batch["state"] != "ready" or batch["conversation_id"] != conversation_id \
+                    or batch["session_id"] != session_id:
+                return PromotionResult(False, batch_id, "batch_not_ready")
+
+            # Pre-transaction claim: the sole write outside the publish
+            # transaction (ABC-10). A crash here leaves a recoverable
+            # promoting row and publishes nothing.
+            cursor = conn.execute(
+                "UPDATE compaction_batches SET state = 'promoting', updated_at = ? "
+                "WHERE batch_id = ? AND state = 'ready' AND conversation_id = ? "
+                "AND session_id = ?",
+                (time.time(), batch_id, conversation_id, session_id),
+            )
+            conn.commit()
+            if cursor.rowcount != 1:
+                return PromotionResult(False, batch_id, "batch_not_ready")
+
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                # Lock contention aborts promotion; foreground falls back
+                # to the synchronous path (OI-AB-6).
+                conn.execute(
+                    "UPDATE compaction_batches SET state = 'ready', updated_at = ? "
+                    "WHERE batch_id = ? AND state = 'promoting'",
+                    (time.time(), batch_id),
+                )
+                conn.commit()
+                return PromotionResult(False, batch_id, "promotion_busy")
+
+            def reject(reason: str) -> PromotionResult:
+                conn.execute(
+                    "UPDATE compaction_batches SET state = 'rejected', "
+                    "rejected_reason = ?, updated_at = ? WHERE batch_id = ?",
+                    (reason, time.time(), batch_id),
+                )
+                conn.commit()
+                return PromotionResult(False, batch_id, reason)
+
+            try:
+                pending_rows = conn.execute(
+                    "SELECT * FROM pending_summary_nodes WHERE batch_id = ? "
+                    "ORDER BY source_range_start_store_id, source_range_end_store_id",
+                    (batch_id,),
+                ).fetchall()
+                has_depth_gt_0 = any(row["depth"] > 0 for row in pending_rows)
+
+                if not self._async_compaction_enabled():
+                    return reject("feature_disabled")
+                if self._async_compaction_policy_fingerprint(
+                    include_depth0_only=not has_depth_gt_0
+                ) != batch["policy_fingerprint"]:
+                    return reject("policy_fingerprint_mismatch")
+                if self._async_compaction_route_fingerprint() != batch["summary_route_fingerprint"]:
+                    return reject("summary_route_fingerprint_mismatch")
+
+                frontier_row = conn.execute(
+                    "SELECT current_frontier_store_id FROM lcm_lifecycle_state "
+                    "WHERE conversation_id = ? AND current_session_id = ?",
+                    (conversation_id, session_id),
+                ).fetchone()
+                current_frontier = int(frontier_row[0]) if frontier_row else 0
+                # The frontier must sit strictly before the batch range: the
+                # leading anchor is never compacted, so a first batch may
+                # start at store_id 2 while the frontier is still 0. A
+                # foreground pass that already consumed part of the range
+                # advances the frontier into/through it (ABC-13).
+                if current_frontier >= int(batch["frontier_start_store_id"]):
+                    return reject("frontier_mismatch")
+
+                if messages:
+                    fresh_tail_start = self._fresh_tail_start(list(messages))
+                    tail_ids = []
+                    if fresh_tail_start < len(messages):
+                        id_map = self._get_store_id_map_for_messages(
+                            list(messages)[fresh_tail_start:]
+                        )
+                        tail_ids = sorted(
+                            sid for sid in id_map.values()
+                        )
+                    if tail_ids and int(batch["frontier_end_store_id"]) >= min(tail_ids):
+                        return reject("fresh_tail_boundary_moved")
+                else:
+                    return reject("fresh_tail_boundary_moved")
+
+                all_source_ids: List[int] = []
+                for row in pending_rows:
+                    all_source_ids.extend(json.loads(row["source_ids"]))
+                if sorted(all_source_ids) != all_source_ids or len(set(all_source_ids)) != len(all_source_ids):
+                    return reject("pending_coverage_gap")
+                if not pending_rows or min(all_source_ids) != int(batch["frontier_start_store_id"]) \
+                        or max(all_source_ids) != int(batch["frontier_end_store_id"]) \
+                        or int(batch["prepared_leaf_count"]) != int(batch["expected_leaf_count"]) \
+                        or len(pending_rows) != int(batch["expected_leaf_count"]):
+                    return reject("pending_coverage_gap")
+
+                source_rows = self._async_compaction_source_rows(conn, sorted(set(all_source_ids)))
+                if len(source_rows) != len(set(all_source_ids)):
+                    return reject("source_identity_mismatch")
+                identity_by_id = {
+                    row["store_id"]: self._async_compaction_identity_hash(row)
+                    for row in source_rows
+                }
+                coverage_hash = hashlib.sha256(
+                    "\n".join(
+                        identity_by_id[sid] for sid in sorted(set(all_source_ids))
+                    ).encode("utf-8")
+                ).hexdigest()
+                if coverage_hash != batch["source_coverage_hash"]:
+                    return reject("source_identity_mismatch")
+                for row in pending_rows:
+                    expected_hashes = json.loads(row["source_identity_hashes"])
+                    actual_hashes = [
+                        identity_by_id.get(sid) for sid in json.loads(row["source_ids"])
+                    ]
+                    if expected_hashes != actual_hashes or any(h is None for h in actual_hashes):
+                        return reject("source_identity_mismatch")
+
+                canonical_sources: set[int] = set()
+                for (source_ids_json,) in conn.execute(
+                    "SELECT source_ids FROM summary_nodes WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall():
+                    try:
+                        canonical_sources.update(json.loads(source_ids_json))
+                    except (TypeError, ValueError):
+                        continue
+                if canonical_sources & set(all_source_ids):
+                    return reject("canonical_source_overlap")
+
+                timestamps = {row["store_id"]: row["timestamp"] for row in source_rows}
+                for row in pending_rows:
+                    chunk_ids = sorted(json.loads(row["source_ids"]))
+                    chunk_timestamps = [
+                        timestamps[sid] for sid in chunk_ids if sid in timestamps
+                    ]
+                    conn.execute(
+                        "INSERT INTO summary_nodes "
+                        "(session_id, depth, summary, token_count, source_token_count, "
+                        "source_ids, source_type, created_at, earliest_at, latest_at, "
+                        "expand_hint) VALUES (?, ?, ?, ?, ?, ?, 'messages', ?, ?, ?, ?)",
+                        (
+                            session_id,
+                            int(row["depth"]),
+                            row["summary"],
+                            count_tokens(row["summary"]),
+                            int(row["source_token_count"]),
+                            json.dumps(chunk_ids),
+                            time.time(),
+                            min(chunk_timestamps) if chunk_timestamps else None,
+                            max(chunk_timestamps) if chunk_timestamps else None,
+                            self._extract_expand_hint(row["summary"]),
+                        ),
+                    )
+                if getattr(self, "_async_compaction_publish_failure_hook", None) == "after_canonical_insert":
+                    raise RuntimeError("injected async promotion failure")
+                conn.execute(
+                    "UPDATE lcm_lifecycle_state "
+                    "SET current_frontier_store_id = MAX(current_frontier_store_id, ?), "
+                    "updated_at = ? WHERE conversation_id = ? AND current_session_id = ?",
+                    (int(batch["frontier_end_store_id"]), time.time(), conversation_id, session_id),
+                )
+                conn.execute(
+                    "UPDATE compaction_batches SET state = 'promoted', "
+                    "promoted_at = ?, updated_at = ? WHERE batch_id = ?",
+                    (time.time(), time.time(), batch_id),
+                )
+                conn.execute(
+                    "UPDATE compaction_batches SET state = 'superseded', updated_at = ? "
+                    "WHERE conversation_id = ? AND batch_id != ? "
+                    "AND state IN ('pending', 'preparing', 'ready')",
+                    (time.time(), conversation_id, batch_id),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                # The claim write already ran; restore ready so the batch
+                # remains promotable and diagnostics stay truthful.
+                try:
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'ready', updated_at = ? "
+                        "WHERE batch_id = ? AND state = 'promoting'",
+                        (time.time(), batch_id),
+                    )
+                    conn.commit()
+                except Exception:
+                    pass
+                raise
+
+            self._last_compacted_store_id = max(
+                int(getattr(self, "_last_compacted_store_id", 0) or 0),
+                int(batch["frontier_end_store_id"]),
+            )
+            return PromotionResult(
+                promoted=True,
+                batch_id=batch_id,
+                reason="",
+                promoted_leaf_count=sum(1 for row in pending_rows if row["depth"] == 0),
+                promoted_node_count=len(pending_rows),
+            )
+        finally:
+            if not own_conn:
+                conn.row_factory = previous_row_factory
+            if own_conn:
+                conn.close()
+
+    def _attempt_async_compaction_promotion(self, messages) -> None:
+        """compress() hook: promote one ready batch before synchronous work."""
+        if not self._async_compaction_enabled():
+            return
+        conversation_id = getattr(self, "current_conversation_id", None)
+        session_id = getattr(self, "current_session_id", None)
+        if not conversation_id or not session_id:
+            return
+        conn = self._async_compaction_conn()
+        if conn is None or not self._async_compaction_tables_exist(conn):
+            return
+        try:
+            row = conn.execute(
+                "SELECT batch_id FROM compaction_batches WHERE conversation_id = ? "
+                "AND session_id = ? AND state = 'ready' ORDER BY created_at DESC LIMIT 1",
+                (conversation_id, session_id),
+            ).fetchone()
+        except Exception:
+            return
+        if not row:
+            return
+        try:
+            self.promote_prepared_compaction(row[0], messages)
+        except Exception:
+            logger.exception("async background compaction promotion failed; falling back")
 
     # -- recovery (U-AB-3 bind hook; spec section 3.6) -----------------------
 

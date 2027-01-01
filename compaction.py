@@ -480,6 +480,10 @@ class CompactionMixin:
         # or provider context after the durable row has been written.
         native_save = self._take_session_end_preflight(messages)
         working_messages = self._ingest_messages(messages)
+        # Async/background compaction: attempt atomic promotion of one ready
+        # batch before any synchronous summarization (ABC-9). Promotion
+        # failure or rejection falls back to the synchronous pass below.
+        self._attempt_async_compaction_promotion(working_messages)
         save_evidence, save_leaf_inputs = self._session_end_leaf_inputs(messages, working_messages, native_save)
         save_published: dict[int, SummaryNode] = {}
         ingest_cleanup_changed_active_context = working_messages != messages
