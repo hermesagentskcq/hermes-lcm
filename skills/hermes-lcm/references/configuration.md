@@ -38,6 +38,7 @@ Use `docs/operator-guide.md` as the complete current source. Start with:
 - `LCM_LEAF_CHUNK_TOKENS`: maximum raw material per leaf compaction group;
 - `LCM_DATABASE_PATH`: profile-local SQLite path when the default is unsuitable;
 - `LCM_IGNORE_SESSION_PATTERNS` and `LCM_STATELESS_SESSION_PATTERNS`: storage ownership boundaries;
+- `LCM_ASYNC_BACKGROUND_COMPACTION_ENABLED` (plus `*_WORKER_ENABLED` for off-path scheduling): prepare leaf summaries in the background and promote them atomically in `compress()`; see `docs/operator-guide.md` and `docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md`;
 - summary/embedding provider settings only after confirming credentials, cost, and data handling.
 
 `lcm_status` keeps trigger policy separate from usage telemetry. `context_length`,

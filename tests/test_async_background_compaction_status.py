@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import time
 
-import pytest
 
 from hermes_lcm.async_compaction import BatchSummary, PromotionResult
 from hermes_lcm.config import LCMConfig

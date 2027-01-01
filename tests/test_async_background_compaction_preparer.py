@@ -11,7 +11,6 @@ import time
 import pytest
 
 from hermes_lcm.config import LCMConfig
-from hermes_lcm.db_bootstrap import ensure_async_compaction_tables
 from hermes_lcm.engine import LCMEngine
 
 

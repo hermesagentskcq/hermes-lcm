@@ -1,5 +1,10 @@
 # Opt-in async/background compaction with atomic publish
 
+> **Superseded.** This design spike is implemented as specified in
+> [`docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md`](ASYNC_BACKGROUND_COMPACTION_SPEC.md)
+> (normative rules ABC-1…ABC-23). Where the spike and the spec disagree, the
+> spec wins. This document is kept for its acceptance-test intent and rationale.
+
 Design spike for preparing old stable chunks off the turn-critical path while keeping current LCM behavior unchanged unless explicitly enabled.
 
 Refs:

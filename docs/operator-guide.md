@@ -272,6 +272,12 @@ environment variables:
 | `LCM_ROLLUP_DAILY_MAX_TOKENS` | `15000` | Hard token ceiling for a daily rollup |
 | `LCM_ROLLUP_AGGREGATE_MAX_TOKENS` | `20000` | Hard token ceiling for weekly and monthly rollups |
 | `LCM_ROLLUP_BUILDS_PER_PASS` | `2` | Maximum rollups built by one automatic pass or `/lcm rollups rebuild` command |
+| `LCM_ASYNC_BACKGROUND_COMPACTION_ENABLED` | `false` | Opt in to background preparation of leaf summaries; promotion happens atomically in `compress()` |
+| `LCM_ASYNC_BACKGROUND_COMPACTION_WORKER_ENABLED` | `false` | Also schedule preparation off-path on bind/ingest (requires the enabled flag) |
+| `LCM_ASYNC_BACKGROUND_COMPACTION_MAX_BATCHES` | `2` | Maximum non-terminal preparation batches per conversation |
+| `LCM_ASYNC_BACKGROUND_COMPACTION_MAX_CONCURRENT` | `1` | Process-wide cap on simultaneous background summarizer calls |
+| `LCM_ASYNC_BACKGROUND_COMPACTION_RETRY_BACKOFF_SECONDS` | `300` | Backoff before a failed batch may be retried |
+| `LCM_ASYNC_BACKGROUND_COMPACTION_STALE_PREPARING_TIMEOUT_SECONDS` | `900` | Lease after which an unclaimed `preparing` batch can be reclaimed |
 | `LCM_EXPANSION_TIMEOUT_MS` | `120000` | Timeout for one `lcm_expand_query` synthesis call |
 | `LCM_DATABASE_PATH` | auto | SQLite database path. Empty config resolves to `HERMES_HOME/lcm.db`; plugin installs or operators may set this env var to another profile-scoped path such as `~/.hermes/hermes-lcm.db`. |
 | `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` | `24` | Minimum hours between startup FTS5 deep integrity-checks (O(index size)). `0` checks every startup (previous behavior); a negative value never checks on startup. Structural checks always run regardless. |
@@ -337,6 +343,28 @@ settings before opting in; sensitive-pattern redaction is also default-off and
 is forward-only.
 
 Advanced compaction, assembly, and extraction knobs are defined in `config.py`.
+
+### Async/background compaction operations
+
+Async/background compaction is opt-in and default-off. Set
+`LCM_ASYNC_BACKGROUND_COMPACTION_ENABLED=true` to allow prepared leaf
+summaries to be promoted atomically at the start of the next `compress()`;
+set `LCM_ASYNC_BACKGROUND_COMPACTION_WORKER_ENABLED=true` additionally to
+schedule preparation off-path on session bind and ingest. Enabling the
+feature creates the `compaction_batches` and `pending_summary_nodes`
+tables lazily; a disabled install creates no such tables and leaves the
+core `schema_version` untouched, so a base build still opens the database.
+
+Prepared summaries are non-canonical until promotion: search, recall,
+and doctor integrity checks behave as if they do not exist. Promotion
+re-validates source identity, policy and summary-route fingerprints,
+frontier, and fresh-tail boundary inside one transaction; any mismatch
+rejects the whole batch and the synchronous pass falls back. Sealed
+complete-fanin groups are pre-condensed into pending parents and publish
+in the same transaction, children first. Watch state in the
+`async_compaction` section of `lcm_status` and the `async_compaction`
+check of `lcm_doctor` (pass when disabled; warn-only anomalies).
+Normative behavior: `docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md`.
 
 ### Temporal rollup operations
 

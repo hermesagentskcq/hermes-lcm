@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 
-import pytest
 
 from hermes_lcm.config import ENV_FIELD_SPECS, LCMConfig
 from hermes_lcm.db_bootstrap import (

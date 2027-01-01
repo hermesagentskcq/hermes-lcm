@@ -31,3 +31,4 @@ Cleanup apply is separately feature-gated. Never infer permission to enable it f
 - Weak exact recall: verify source rows exist, query construction/scope is correct, summary health is sound, and embedding coverage/provenance matches the requested mode.
 - Conflicting summary and raw evidence: prefer the newer exact raw evidence and inspect lineage.
 - Path B/context-engine schema log: expected on hosts where plugin-registry handlers do not receive active messages; context-engine schemas and dispatch remain the healthy route.
+- `async_compaction` doctor check warns (never fails): stale `preparing` batches past the lease timeout, failed batches past backoff with no retry scheduled, or orphan pending rows. Disabled async compaction reports `pass` with zero counts; prepared summaries are invisible to search/recall until promotion.

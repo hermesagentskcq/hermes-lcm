@@ -6,7 +6,6 @@ promotion, and its failure never blocks preparation.
 
 from __future__ import annotations
 
-import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine

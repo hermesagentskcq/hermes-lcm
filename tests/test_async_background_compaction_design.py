@@ -1,9 +1,7 @@
-"""RED spike tests for opt-in async/background compaction.
+"""Acceptance tests for opt-in async/background compaction.
 
-These tests intentionally describe the desired public/private contract before
-implementation exists. They stay xfailed on the design branch so the normal
-suite remains green, but strict xfail means each scenario becomes a real gate as
-soon as the feature starts landing.
+Originally written as strict-xfail design-spike tests; implemented by
+U-AB-1..U-AB-6 (see docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md section 6).
 """
 
 from __future__ import annotations
@@ -14,12 +12,6 @@ import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
-
-pytestmark = pytest.mark.xfail(
-    strict=True,
-    reason="async/background compaction with atomic publish is design-only; implementation not landed",
-)
-
 
 def _engine(tmp_path, *, session_id="async-session", conversation_id="async-conversation"):
     config = LCMConfig(
@@ -55,10 +47,6 @@ def _messages(count=10, *, prefix="message"):
     return messages
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-1/U-AB-2: default-disabled path is implemented",
-)
 def test_default_disabled_async_compaction_is_inert(tmp_path):
     """Given default config, background prep is disabled and reports zero async debt."""
     config = LCMConfig(
@@ -90,10 +78,6 @@ def test_default_disabled_async_compaction_is_inert(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-3: manual leaf preparer implemented",
-)
 def test_pending_summaries_are_invisible_until_atomic_promotion(tmp_path):
     """Given prepared pending leaves, active context/readers ignore them until promotion."""
     engine = _engine(tmp_path)
@@ -114,10 +98,6 @@ def test_pending_summaries_are_invisible_until_atomic_promotion(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_atomic_promotion_rejects_stale_source_identity(tmp_path):
     """Given source rows changed after prep, promotion rejects without canonical mutation."""
     engine = _engine(tmp_path)
@@ -143,10 +123,6 @@ def test_atomic_promotion_rejects_stale_source_identity(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_atomic_promotion_rejects_live_config_change(tmp_path):
     """Given live config changes after prep, live policy wins over stale persisted metadata."""
     engine = _engine(tmp_path)
@@ -166,10 +142,6 @@ def test_atomic_promotion_rejects_live_config_change(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_atomic_promotion_rejects_summary_route_change(tmp_path):
     """Given summary model changes after prep, promotion rejects stale route output."""
     engine = _engine(tmp_path)
@@ -189,10 +161,6 @@ def test_atomic_promotion_rejects_summary_route_change(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_atomic_promotion_rejects_live_threshold_policy_change(tmp_path):
     """Given threshold changes after prep, live config beats persisted batch policy."""
     engine = _engine(tmp_path)
@@ -212,10 +180,6 @@ def test_atomic_promotion_rejects_live_threshold_policy_change(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_foreground_compaction_race_supersedes_pending_batch(tmp_path, monkeypatch):
     """Given a ready batch, compress() promotes it before synchronous work.
 
@@ -245,10 +209,6 @@ def test_foreground_compaction_race_supersedes_pending_batch(tmp_path, monkeypat
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-3: manual leaf preparer implemented",
-)
 def test_summary_failure_backoff_does_not_wedge_foreground_compaction(tmp_path, monkeypatch):
     """Given background summary failure, backoff is visible but foreground can still compact."""
     engine = _engine(tmp_path)
@@ -276,10 +236,6 @@ def test_summary_failure_backoff_does_not_wedge_foreground_compaction(tmp_path, 
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-3: manual leaf preparer implemented",
-)
 def test_restart_recovers_or_discards_pending_batches_safely(tmp_path):
     """Given pending/preparing rows at shutdown, restart never treats them as canonical."""
     db_path = tmp_path / "restart.db"
@@ -308,10 +264,6 @@ def test_restart_recovers_or_discards_pending_batches_safely(tmp_path):
         restarted.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_successful_atomic_promotion_is_all_or_nothing(tmp_path):
     """Given a valid ready batch, node insert/frontier advance/batch state commit together."""
     engine = _engine(tmp_path)
@@ -336,10 +288,6 @@ def test_successful_atomic_promotion_is_all_or_nothing(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_atomic_promotion_rolls_back_partial_publish_failure(tmp_path):
     """Given a mid-promotion failure, no canonical node/frontier/batch half-state remains."""
     engine = _engine(tmp_path)
@@ -363,10 +311,6 @@ def test_atomic_promotion_rolls_back_partial_publish_failure(tmp_path):
         engine.shutdown()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="un-xfailed by U-AB-4: atomic promotion implemented",
-)
 def test_status_and_doctor_report_async_compaction_counts(tmp_path):
     """Given mixed async states, status and doctor expose pending/prepared/promoted/rejected counts."""
     engine = _engine(tmp_path)
