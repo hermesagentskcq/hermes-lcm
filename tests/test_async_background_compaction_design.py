@@ -324,7 +324,10 @@ def test_successful_atomic_promotion_is_all_or_nothing(tmp_path):
         result = engine.promote_prepared_compaction(batch.batch_id, messages)
 
         assert result.promoted is True
-        assert engine._dag.get_session_node_count(engine.current_session_id) == batch.expected_leaf_count
+        assert result.promoted_leaf_count == batch.expected_leaf_count
+        # Leaves plus any sealed depth-1 parents, all in one transaction.
+        assert engine._dag.get_session_node_count(engine.current_session_id) == result.promoted_node_count
+        assert result.promoted_node_count >= batch.expected_leaf_count
         lifecycle = engine.get_status()["lifecycle"]
         assert lifecycle["current_frontier_store_id"] > old_frontier
         assert lifecycle["current_frontier_store_id"] == batch.frontier_end_store_id

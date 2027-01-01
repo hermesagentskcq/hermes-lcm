@@ -780,6 +780,22 @@ class AsyncCompactionMixin:
                 "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()
             if final_row["state"] != "failed" and int(final_row["prepared_leaf_count"]) >= int(final_row["expected_leaf_count"]):
+                # Leaves complete: try sealed (complete-fanin) parent prep.
+                # Parents are bonus work — a failure leaves the batch
+                # leaf-only ready.
+                if self._async_compaction_prepare_sealed_parents(
+                    conn, batch_id, focus_topic=final_row["focus_topic"]
+                ):
+                    conn.execute(
+                        "UPDATE compaction_batches SET policy_fingerprint = ?, updated_at = ? "
+                        "WHERE batch_id = ?",
+                        (
+                            self._async_compaction_policy_fingerprint(include_depth0_only=False),
+                            time.time(),
+                            batch_id,
+                        ),
+                    )
+                    conn.commit()
                 conn.execute(
                     "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
                     (time.time(), batch_id),
@@ -810,6 +826,119 @@ class AsyncCompactionMixin:
                 conn.row_factory = previous_row_factory
             if own_conn and private_conn is not None:
                 private_conn.close()
+
+    @staticmethod
+    def _async_compaction_child_identity(pending_id: str, summary: str) -> str:
+        """Identity hash binding a depth > 0 pending row to one child row."""
+        return hashlib.sha256(
+            f"{pending_id}|{hashlib.sha256((summary or '').encode('utf-8')).hexdigest()}".encode("utf-8")
+        ).hexdigest()
+
+    def _async_compaction_prepare_sealed_parents(self, conn, batch_id: str, *, focus_topic) -> bool:
+        """Pre-condense complete (sealed) fanin groups into pending parents.
+
+        A group is sealed only when it holds exactly ``condensation_fanin``
+        same-batch rows at one depth; partial groups wait (ABC-19). Cache
+        friendly suppression is honoured via the foreground gate. Parent
+        summarization failure leaves the batch leaf-only ready.
+        """
+        config = self._config
+        fanin = max(1, int(config.condensation_fanin))
+        if fanin < 2 or int(config.incremental_max_depth) == 0:
+            return False
+        upper = int(config.incremental_max_depth) if int(config.incremental_max_depth) > 0 else 1
+        added_any = False
+        for depth in range(upper):
+            rows = conn.execute(
+                "SELECT * FROM pending_summary_nodes WHERE batch_id = ? AND depth = ? "
+                "ORDER BY source_range_start_store_id, source_range_end_store_id",
+                (batch_id, depth),
+            ).fetchall()
+            # Rows already consumed as children of a parent at depth+1 are
+            # no longer uncondensed.
+            parent_children = set()
+            for (source_ids_json,) in conn.execute(
+                "SELECT source_ids FROM pending_summary_nodes WHERE batch_id = ? AND depth = ?",
+                (batch_id, depth + 1),
+            ).fetchall():
+                try:
+                    parent_children.update(json.loads(source_ids_json))
+                except (TypeError, ValueError):
+                    continue
+            uncondensed = [row for row in rows if row["pending_id"] not in parent_children]
+            if len(uncondensed) < fanin:
+                continue
+            allow, _reason = self._should_allow_follow_on_condensation(
+                uncondensed_count=len(uncondensed),
+                leaf_compacted_this_turn=True,
+                force_overflow=False,
+            )
+            if not allow:
+                continue
+            for start in range(0, len(uncondensed) - fanin + 1, fanin):
+                group = uncondensed[start:start + fanin]
+                try:
+                    from . import engine as _engine_module
+
+                    combined_text = "\n\n---\n\n".join(row["summary"] for row in group)
+                    source_tokens = sum(int(row["token_count"]) for row in group)
+                    summary_text, _level = _engine_module.summarize_with_escalation(
+                        text=combined_text,
+                        source_tokens=source_tokens,
+                        token_budget=max(1000, int(source_tokens * 0.40)),
+                        depth=depth + 1,
+                        model=config.summary_model,
+                        fallback_models=config.summary_fallback_models,
+                        circuit_breaker=self._summary_circuit_breaker,
+                        spend_guard=self._summary_spend_guard,
+                        timeout=config.summary_timeout_ms / 1000,
+                        l2_budget_ratio=config.l2_budget_ratio,
+                        l3_truncate_tokens=config.l3_truncate_tokens,
+                        focus_topic=focus_topic or "",
+                        custom_instructions=config.custom_instructions,
+                        source_provenance={
+                            "source_type": "pending_summary_nodes",
+                            "pending_ids": [row["pending_id"] for row in group],
+                            "source_depth": depth,
+                        },
+                    )
+                except Exception:
+                    logger.exception("sealed parent preparation failed; batch stays leaf-only")
+                    return added_any
+                child_ids = [row["pending_id"] for row in group]
+                conn.execute(
+                    """
+                    INSERT INTO pending_summary_nodes (
+                      pending_id, batch_id, conversation_id, session_id, depth,
+                      summary, token_count, source_token_count, source_ids,
+                      source_identity_hashes, source_range_start_store_id,
+                      source_range_end_store_id, previous_pending_ids, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uuid.uuid4().hex, batch_id,
+                        getattr(self, "current_conversation_id", ""),
+                        getattr(self, "current_session_id", ""),
+                        depth + 1,
+                        summary_text,
+                        count_tokens(summary_text),
+                        source_tokens,
+                        json.dumps(child_ids),
+                        json.dumps(
+                            [
+                                self._async_compaction_child_identity(row["pending_id"], row["summary"])
+                                for row in group
+                            ]
+                        ),
+                        min(int(row["source_range_start_store_id"]) for row in group),
+                        max(int(row["source_range_end_store_id"]) for row in group),
+                        json.dumps(child_ids),
+                        time.time(),
+                    ),
+                )
+                conn.commit()
+                added_any = True
+        return added_any
 
     def _async_compaction_eligible_prefix(self, messages, *, prep_frontier: int = 0):
         """Messages outside the fresh tail, mapped to store ids, past the frontier.
@@ -1016,16 +1145,35 @@ class AsyncCompactionMixin:
                 else:
                     return reject("fresh_tail_boundary_moved")
 
+                leaf_rows = [row for row in pending_rows if row["depth"] == 0]
                 all_source_ids: List[int] = []
-                for row in pending_rows:
+                for row in leaf_rows:
                     all_source_ids.extend(json.loads(row["source_ids"]))
                 if sorted(all_source_ids) != all_source_ids or len(set(all_source_ids)) != len(all_source_ids):
                     return reject("pending_coverage_gap")
-                if not pending_rows or min(all_source_ids) != int(batch["frontier_start_store_id"]) \
+                if not leaf_rows or min(all_source_ids) != int(batch["frontier_start_store_id"]) \
                         or max(all_source_ids) != int(batch["frontier_end_store_id"]) \
                         or int(batch["prepared_leaf_count"]) != int(batch["expected_leaf_count"]) \
-                        or len(pending_rows) != int(batch["expected_leaf_count"]):
+                        or len(leaf_rows) != int(batch["expected_leaf_count"]):
                     return reject("pending_coverage_gap")
+
+                # Depth > 0 rows must reference existing same-batch rows and
+                # carry matching child identities (ABC-11(8)).
+                pending_by_id = {row["pending_id"]: row for row in pending_rows}
+                for row in pending_rows:
+                    if row["depth"] == 0:
+                        continue
+                    child_ids = json.loads(row["source_ids"])
+                    if any(child_id not in pending_by_id for child_id in child_ids):
+                        return reject("pending_coverage_gap")
+                    expected_hashes = [
+                        self._async_compaction_child_identity(
+                            child_id, pending_by_id[child_id]["summary"]
+                        )
+                        for child_id in child_ids
+                    ]
+                    if json.loads(row["source_identity_hashes"]) != expected_hashes:
+                        return reject("source_identity_mismatch")
 
                 source_rows = self._async_compaction_source_rows(conn, sorted(set(all_source_ids)))
                 if len(source_rows) != len(set(all_source_ids)):
@@ -1041,7 +1189,7 @@ class AsyncCompactionMixin:
                 ).hexdigest()
                 if coverage_hash != batch["source_coverage_hash"]:
                     return reject("source_identity_mismatch")
-                for row in pending_rows:
+                for row in leaf_rows:
                     expected_hashes = json.loads(row["source_identity_hashes"])
                     actual_hashes = [
                         identity_by_id.get(sid) for sid in json.loads(row["source_ids"])
@@ -1062,16 +1210,41 @@ class AsyncCompactionMixin:
                     return reject("canonical_source_overlap")
 
                 timestamps = {row["store_id"]: row["timestamp"] for row in source_rows}
-                for row in pending_rows:
-                    chunk_ids = sorted(json.loads(row["source_ids"]))
+                # Insert children before parents (depth order) and remap
+                # parent source_ids from pending ids to canonical node ids.
+                pending_to_node: Dict[str, int] = {}
+                for row in sorted(
+                    pending_rows,
+                    key=lambda r: (
+                        int(r["depth"]),
+                        int(r["source_range_start_store_id"]),
+                        int(r["source_range_end_store_id"]),
+                    ),
+                ):
+                    if row["depth"] == 0:
+                        chunk_ids = sorted(json.loads(row["source_ids"]))
+                        leaf_store_ids = chunk_ids
+                    else:
+                        chunk_ids = [
+                            pending_to_node[child_id]
+                            for child_id in json.loads(row["source_ids"])
+                        ]
+                        leaf_store_ids = []
+                        stack = list(json.loads(row["source_ids"]))
+                        while stack:
+                            child = pending_by_id[stack.pop()]
+                            if child["depth"] == 0:
+                                leaf_store_ids.extend(json.loads(child["source_ids"]))
+                            else:
+                                stack.extend(json.loads(child["source_ids"]))
                     chunk_timestamps = [
-                        timestamps[sid] for sid in chunk_ids if sid in timestamps
+                        timestamps[sid] for sid in leaf_store_ids if sid in timestamps
                     ]
-                    conn.execute(
+                    cursor = conn.execute(
                         "INSERT INTO summary_nodes "
                         "(session_id, depth, summary, token_count, source_token_count, "
                         "source_ids, source_type, created_at, earliest_at, latest_at, "
-                        "expand_hint) VALUES (?, ?, ?, ?, ?, ?, 'messages', ?, ?, ?, ?)",
+                        "expand_hint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             session_id,
                             int(row["depth"]),
@@ -1079,12 +1252,14 @@ class AsyncCompactionMixin:
                             count_tokens(row["summary"]),
                             int(row["source_token_count"]),
                             json.dumps(chunk_ids),
+                            "messages" if row["depth"] == 0 else "nodes",
                             time.time(),
                             min(chunk_timestamps) if chunk_timestamps else None,
                             max(chunk_timestamps) if chunk_timestamps else None,
                             self._extract_expand_hint(row["summary"]),
                         ),
                     )
+                    pending_to_node[row["pending_id"]] = cursor.lastrowid
                 if getattr(self, "_async_compaction_publish_failure_hook", None) == "after_canonical_insert":
                     raise RuntimeError("injected async promotion failure")
                 conn.execute(

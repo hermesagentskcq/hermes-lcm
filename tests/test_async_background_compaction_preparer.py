@@ -61,7 +61,7 @@ def healthy_summarizer(monkeypatch):
 
 
 def test_prepare_marks_ready_without_touching_canonical_state(tmp_path, healthy_summarizer):
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, incremental_max_depth=0)
     try:
         messages = _messages()
         engine.ingest(messages)
@@ -80,7 +80,7 @@ def test_prepare_marks_ready_without_touching_canonical_state(tmp_path, healthy_
 
 
 def test_prepare_persists_pending_rows_and_focus_derivation(tmp_path, healthy_summarizer):
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, incremental_max_depth=0)
     try:
         messages = _messages()
         engine.ingest(messages)
@@ -116,7 +116,7 @@ def test_prepare_returns_none_when_no_eligible_backlog(tmp_path, healthy_summari
 
 
 def test_prepare_resume_does_not_re_summarize_completed_leaves(tmp_path, monkeypatch):
-    engine = _engine(tmp_path)
+    engine = _engine(tmp_path, incremental_max_depth=0)
     try:
         messages = _messages()
         engine.ingest(messages)
