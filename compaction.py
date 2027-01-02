@@ -590,6 +590,15 @@ class CompactionMixin:
             if threshold_full_sweep_active and time.monotonic() >= sweep_deadline:
                 sweep_stop_reason = "time_budget_exhausted"
                 break
+            # A live async prep pass is already calling the shared summarizer.
+            # Summarizing again here queues the turn behind that call (and
+            # behind auxiliary.compression.timeout). Leave the backlog for the
+            # worker; this turn returns without a synchronous leaf summary.
+            if self._async_compaction_foreground_summary_blocked():
+                noop_reason = "async compaction worker is summarizing"
+                if threshold_full_sweep_active:
+                    sweep_stop_reason = "async_worker_busy"
+                break
             fresh_tail_start = self._fresh_tail_start(pressure_messages)
 
             # Keep only a real system prompt anchored. Gateway sessions may

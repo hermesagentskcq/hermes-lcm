@@ -23,6 +23,8 @@ Normative source: `docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md` (rules ABC-1…23, 
 - The enabled check precedes `ensure_async_compaction_tables` — a disabled-flag direct call must not create feature tables (ABC-1).
 - Pre-transaction `promoting` claim, then one `BEGIN IMMEDIATE` transaction. Re-read the batch inside the transaction and require state `promoting` before validating/publishing.
 - Supersede only **strictly older** `pending`/`ready` batches in the conversation (`frontier_start_store_id <` the promoted batch's). Promoting an older batch must not kill a newer ready one.
+- **Promotion trusts leaf identity hashes, not the insert-time `source_coverage_hash`.** That column is snapshotted when the batch is inserted and rewritten from the leaf hashes when the batch becomes ready. Source rows can change in place before a chunk is summarized. Reject `source_identity_mismatch` only when a stored leaf hash disagrees with the live row. A rejected ready batch is discarded and `compress()` would otherwise summarize that range again on the turn.
+- **Do not start a synchronous leaf summary while any batch lease is still `preparing`.** That pass already holds the shared summary route. `compress()` returns without calling it; the worker keeps the backlog. An expired preparing lease does not block the foreground pass.
 
 ## Fingerprints and diagnostics (§3.4, §3.8)
 

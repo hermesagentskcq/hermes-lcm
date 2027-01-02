@@ -382,6 +382,30 @@ class AsyncCompactionMixin:
             return False
         return {row[0] for row in rows} == {"compaction_batches", "pending_summary_nodes"}
 
+    def _async_compaction_foreground_summary_blocked(self) -> bool:
+        """True when a live prep pass already owns the shared summarizer.
+
+        ``compress()`` must not start a synchronous leaf summary then: the
+        worker is inside the same auxiliary route, and waiting behind it
+        blocks the turn until ``auxiliary.compression.timeout``. A stale
+        preparing row (lease already expired) does not count; bind recovery
+        will reclaim it and the foreground pass may summarize.
+        """
+        if not self._async_compaction_enabled():
+            return False
+        conn = self._async_compaction_conn()
+        if conn is None or not self._async_compaction_tables_exist(conn):
+            return False
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM compaction_batches WHERE state = 'preparing' "
+                "AND lease_expires_at IS NOT NULL AND lease_expires_at >= ? LIMIT 1",
+                (time.time(),),
+            ).fetchone()
+        except Exception:
+            return False
+        return row is not None
+
     def _async_compaction_scope(self):
         """(WHERE clause, params) scoping counts to the current conversation."""
         conversation_id = getattr(self, "current_conversation_id", None)
@@ -659,6 +683,51 @@ class AsyncCompactionMixin:
         ])
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _async_compaction_stored_leaf_coverage_hash(leaf_rows) -> Optional[str]:
+        """Coverage hash of the identities the leaves were actually summarized from.
+
+        Sorted by store id, matching the live-row hash promotion recomputes.
+        Returns None when a leaf row is malformed. This is not the hash stored
+        on the batch at insert time: source rows can change in place before a
+        chunk is summarized, and the leaf hashes are the contract.
+        """
+        pairs: List[Tuple[int, str]] = []
+        for row in leaf_rows:
+            try:
+                source_ids = json.loads(row["source_ids"])
+                hashes = json.loads(row["source_identity_hashes"])
+            except (TypeError, ValueError, KeyError):
+                return None
+            if (
+                not isinstance(source_ids, list)
+                or not isinstance(hashes, list)
+                or len(source_ids) != len(hashes)
+            ):
+                return None
+            pairs.extend((int(sid), str(digest)) for sid, digest in zip(source_ids, hashes))
+        if not pairs:
+            return None
+        pairs.sort()
+        return hashlib.sha256(
+            "\n".join(digest for _sid, digest in pairs).encode("utf-8")
+        ).hexdigest()
+
+    def _async_compaction_refresh_coverage_hash(self, conn, batch_id: str) -> None:
+        """Rewrite the batch coverage hash from the persisted leaf identities."""
+        rows = conn.execute(
+            "SELECT source_ids, source_identity_hashes FROM pending_summary_nodes "
+            "WHERE batch_id = ? AND depth = 0",
+            (batch_id,),
+        ).fetchall()
+        coverage = self._async_compaction_stored_leaf_coverage_hash(rows)
+        if coverage is None:
+            return
+        conn.execute(
+            "UPDATE compaction_batches SET source_coverage_hash = ? WHERE batch_id = ?",
+            (coverage, batch_id),
+        )
+
     def _async_compaction_source_rows(self, conn, store_ids: List[int]) -> List[Dict[str, Any]]:
         if not store_ids:
             return []
@@ -838,6 +907,7 @@ class AsyncCompactionMixin:
                     if tuple(sid for _msg, sid in chunk) not in covered
                 ]
                 if not pending_chunks and int(batch_row["prepared_leaf_count"]) == int(batch_row["expected_leaf_count"]):
+                    self._async_compaction_refresh_coverage_hash(conn, batch_id)
                     conn.execute(
                         "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
                         (now, batch_id),
@@ -1130,6 +1200,7 @@ class AsyncCompactionMixin:
                         ),
                     )
                     conn.commit()
+                self._async_compaction_refresh_coverage_hash(conn, batch_id)
                 conn.execute(
                     "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
                     (time.time(), batch_id),
@@ -1558,12 +1629,18 @@ class AsyncCompactionMixin:
                     row["store_id"]: self._async_compaction_identity_hash(row)
                     for row in source_rows
                 }
-                coverage_hash = hashlib.sha256(
+                live_coverage = hashlib.sha256(
                     "\n".join(
                         identity_by_id[sid] for sid in sorted(set(all_source_ids))
                     ).encode("utf-8")
                 ).hexdigest()
-                if coverage_hash != batch["source_coverage_hash"]:
+                # Compare against the leaf hashes captured at summarize time,
+                # not source_coverage_hash from batch insert. The column is
+                # refreshed when the batch becomes ready, but a batch already
+                # marked ready (or resumed after an in-place source edit) must
+                # still promote when every stored leaf hash matches the live row.
+                stored_coverage = self._async_compaction_stored_leaf_coverage_hash(leaf_rows)
+                if stored_coverage is None or stored_coverage != live_coverage:
                     return reject("source_identity_mismatch")
                 for row in leaf_rows:
                     expected_hashes = json.loads(row["source_identity_hashes"])

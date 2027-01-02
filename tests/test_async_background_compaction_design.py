@@ -7,6 +7,7 @@ U-AB-1..U-AB-6 (see docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md section 6).
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -367,5 +368,66 @@ def test_status_and_doctor_report_async_compaction_counts(tmp_path):
         async_checks = [check for check in doctor["checks"] if check["check"].startswith("async_compaction")]
         assert async_checks
         assert any("prepared_batches" in check["detail"] for check in async_checks)
+    finally:
+        engine.shutdown()
+
+
+def test_promotion_ignores_stale_insert_time_coverage_hash(tmp_path):
+    """A ready batch promotes when leaf hashes match, even if the insert-time column does not.
+
+    source_coverage_hash is taken when the batch is inserted. Leaf identity
+    hashes are taken later, when each chunk is summarized. An in-place source
+    edit between those two points must not discard a summary that still
+    matches the live row.
+    """
+    engine = _engine(tmp_path)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+
+        engine._store._conn.execute(
+            "UPDATE compaction_batches SET source_coverage_hash = ? WHERE batch_id = ?",
+            ("stale-insert-time-hash", batch.batch_id),
+        )
+        engine._store._conn.commit()
+
+        result = engine.promote_prepared_compaction(batch.batch_id, messages)
+
+        assert result.promoted is True
+        assert engine._dag.get_session_node_count(engine.current_session_id) >= 1
+    finally:
+        engine.shutdown()
+
+
+def test_foreground_compression_does_not_summarize_while_worker_is_preparing(tmp_path, monkeypatch):
+    """A live preparing batch owns the summarizer; compress() must not call it too."""
+    engine = _engine(tmp_path)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        engine._store._conn.execute(
+            "UPDATE compaction_batches SET state = 'preparing', lease_expires_at = ? "
+            "WHERE batch_id = ?",
+            (time.time() + 900, batch.batch_id),
+        )
+        engine._store._conn.commit()
+
+        calls = {"n": 0}
+
+        def _summarize(**kwargs):
+            calls["n"] += 1
+            return ("foreground summary", 0)
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", _summarize)
+        compacted = engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+
+        assert calls["n"] == 0
+        assert compacted == messages or engine._last_compression_status == "noop"
+        assert engine._last_compression_noop_reason == "async compaction worker is summarizing"
+        assert engine._dag.get_session_node_count(engine.current_session_id) == 0
     finally:
         engine.shutdown()
