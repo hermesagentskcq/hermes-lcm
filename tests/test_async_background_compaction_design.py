@@ -490,3 +490,84 @@ def test_foreground_compression_blocked_by_another_sessions_inflight(tmp_path, m
         first._async_compaction_unmark_inflight("other-session-batch")
         first.shutdown()
         second.shutdown()
+
+
+def test_foreground_blocked_for_whole_prepare_pass(tmp_path, monkeypatch):
+    engine = _engine(tmp_path)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        engine._async_compaction_mark_pass("live-pass")
+        calls = {"n": 0}
+
+        def _summarize(**_kwargs):
+            calls["n"] += 1
+            return ("foreground summary", 0)
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", _summarize)
+        assert engine._async_compaction_foreground_summary_blocked() is True
+        engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        assert calls["n"] == 0
+        assert engine._last_compression_noop_reason == "async compaction worker is summarizing"
+    finally:
+        engine._async_compaction_unmark_pass("live-pass")
+        engine.shutdown()
+
+
+def test_overlap_rejection_skips_synchronous_summary(tmp_path, monkeypatch):
+    engine = _engine(tmp_path)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        conn = engine._store.connection
+        conn.execute(
+            "INSERT INTO summary_nodes (session_id, depth, summary, token_count, "
+            "source_token_count, source_ids, source_type, created_at, earliest_at, "
+            "latest_at, expand_hint) VALUES (?, 0, 'already published', 3, 20, ?, "
+            "'messages', ?, NULL, NULL, '')",
+            (engine.current_session_id, json.dumps([batch.source_ids[0]]), time.time()),
+        )
+        conn.commit()
+        calls = {"n": 0}
+
+        def _summarize(**_kwargs):
+            calls["n"] += 1
+            return ("should not run", 0)
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", _summarize)
+        engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        assert calls["n"] == 0
+        assert (
+            engine._last_compression_noop_reason
+            == "async compaction promotion declined synchronous summary"
+        )
+    finally:
+        engine.shutdown()
+
+
+def test_retry_timer_rearms_when_queue_is_full():
+    import contextvars
+
+    from hermes_lcm.async_compaction import _AsyncCompactionScheduler
+
+    sched = _AsyncCompactionScheduler(max_pending_jobs=1)
+    key = ("conversation", "session")
+    job = lambda: None
+    timer_holder = {}
+
+    class _Timer:
+        def cancel(self):
+            timer_holder["cancelled"] = True
+
+    sched._delayed[key] = (_Timer(), job, contextvars.Context(), None)
+    sched._enqueue_locked = lambda *args, **kwargs: False
+    try:
+        sched._fire_delayed(key)
+        assert key in sched._delayed
+        assert sched._delayed[key][0] is not _Timer
+    finally:
+        entry = sched._delayed.pop(key, None)
+        if entry is not None:
+            entry[0].cancel()

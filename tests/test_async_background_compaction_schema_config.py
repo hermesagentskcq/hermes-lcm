@@ -28,6 +28,16 @@ ASYNC_FIELDS = {
         int,
         900,
     ),
+    "async_background_compaction_max_leaves_per_batch": (
+        "LCM_ASYNC_BACKGROUND_COMPACTION_MAX_LEAVES_PER_BATCH",
+        int,
+        8,
+    ),
+    "async_background_compaction_failure_budget_seconds": (
+        "LCM_ASYNC_BACKGROUND_COMPACTION_FAILURE_BUDGET_SECONDS",
+        int,
+        1800,
+    ),
 }
 
 
@@ -55,6 +65,34 @@ def test_async_compaction_env_parsing(monkeypatch):
     assert config.async_background_compaction_max_concurrent == 7
     assert config.async_background_compaction_retry_backoff_seconds == 7
     assert config.async_background_compaction_stale_preparing_timeout_seconds == 7
+    assert config.async_background_compaction_max_leaves_per_batch == 7
+    assert config.async_background_compaction_failure_budget_seconds == 7
+
+
+def test_ensure_adds_failure_streak_column_on_existing_table():
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE compaction_batches (
+              batch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, session_id TEXT NOT NULL,
+              state TEXT NOT NULL, frontier_start_store_id INTEGER NOT NULL,
+              frontier_end_store_id INTEGER NOT NULL, fresh_tail_count INTEGER NOT NULL,
+              fresh_tail_max_tokens INTEGER NOT NULL, leaf_chunk_tokens INTEGER NOT NULL,
+              policy_fingerprint TEXT NOT NULL, summary_route_fingerprint TEXT NOT NULL,
+              source_coverage_hash TEXT NOT NULL, expected_leaf_count INTEGER NOT NULL,
+              prepared_leaf_count INTEGER NOT NULL DEFAULT 0, failure_count INTEGER NOT NULL DEFAULT 0,
+              focus_topic TEXT, focus_derivation TEXT, next_retry_at REAL, last_error TEXT,
+              lease_expires_at REAL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+              promoted_at REAL, rejected_reason TEXT
+            );
+            """
+        )
+        ensure_async_compaction_tables(conn)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(compaction_batches)")}
+        assert "failure_streak_started_at" in columns
+    finally:
+        conn.close()
 
 
 def test_ensure_async_compaction_tables_creates_schema():
@@ -79,7 +117,7 @@ def test_ensure_async_compaction_tables_creates_schema():
             "fresh_tail_count", "fresh_tail_max_tokens", "leaf_chunk_tokens",
             "policy_fingerprint", "summary_route_fingerprint",
             "source_coverage_hash", "expected_leaf_count", "prepared_leaf_count",
-            "failure_count", "focus_topic", "focus_derivation",
+            "failure_count", "failure_streak_started_at", "focus_topic", "focus_derivation",
             "next_retry_at", "last_error", "lease_expires_at",
             "created_at", "updated_at", "promoted_at", "rejected_reason",
         } <= batch_columns

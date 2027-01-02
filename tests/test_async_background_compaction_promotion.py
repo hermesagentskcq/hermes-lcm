@@ -112,6 +112,25 @@ def test_promote_rejects_canonical_source_overlap(prepared):
     assert engine._dag.get_session_node_count(engine.current_session_id) == 1
 
 
+def test_promote_ignores_depth_gt0_ids_that_collide_with_store_ids(prepared):
+    engine, messages, batch = prepared
+    conn = engine._store.connection
+    conn.execute(
+        "INSERT INTO summary_nodes (session_id, depth, summary, token_count, "
+        "source_token_count, source_ids, source_type, created_at, earliest_at, "
+        "latest_at, expand_hint) VALUES (?, 1, 'parent node id collision', 3, 20, ?, "
+        "'nodes', ?, NULL, NULL, '')",
+        (
+            engine.current_session_id,
+            json.dumps([batch.source_ids[0]]),
+            0.0,
+        ),
+    )
+    conn.commit()
+    result = engine.promote_prepared_compaction(batch.batch_id, messages)
+    assert result.promoted is True, result.reason
+
+
 def test_reject_prepared_compaction_marks_rejected(prepared):
     engine, _messages_list, batch = prepared
     assert engine.reject_prepared_compaction(batch.batch_id, reason="policy_fingerprint_mismatch") is True

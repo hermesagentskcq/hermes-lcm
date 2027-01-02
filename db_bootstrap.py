@@ -1586,7 +1586,7 @@ def ensure_async_compaction_tables(conn: sqlite3.Connection) -> None:
           fresh_tail_count INTEGER NOT NULL, fresh_tail_max_tokens INTEGER NOT NULL, leaf_chunk_tokens INTEGER NOT NULL,
           policy_fingerprint TEXT NOT NULL, summary_route_fingerprint TEXT NOT NULL, source_coverage_hash TEXT NOT NULL,
           expected_leaf_count INTEGER NOT NULL, prepared_leaf_count INTEGER NOT NULL DEFAULT 0,
-          failure_count INTEGER NOT NULL DEFAULT 0, focus_topic TEXT, focus_derivation TEXT,
+          failure_count INTEGER NOT NULL DEFAULT 0, failure_streak_started_at REAL, focus_topic TEXT, focus_derivation TEXT,
           next_retry_at REAL, last_error TEXT, lease_expires_at REAL,
           created_at REAL NOT NULL, updated_at REAL NOT NULL, promoted_at REAL, rejected_reason TEXT
         );
@@ -1606,6 +1606,14 @@ def ensure_async_compaction_tables(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_pending_summary_nodes_batch_range ON pending_summary_nodes(batch_id, source_range_start_store_id);
         """
     )
+    columns = {
+        row[1]
+        for row in conn.execute("PRAGMA table_info(compaction_batches)").fetchall()
+    }
+    if "failure_streak_started_at" not in columns:
+        conn.execute(
+            "ALTER TABLE compaction_batches ADD COLUMN failure_streak_started_at REAL"
+        )
 
 
 def ensure_chunk_tables(conn: sqlite3.Connection) -> None:

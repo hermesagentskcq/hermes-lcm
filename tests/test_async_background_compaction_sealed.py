@@ -182,3 +182,24 @@ def test_parent_pending_rows_reference_same_batch_leaves(tmp_path, healthy_summa
             assert len(json.loads(hashes_json)) == len(source_ids)
     finally:
         engine.shutdown()
+
+
+def test_sealed_parent_calls_carry_chunk_deadline(tmp_path, monkeypatch):
+    seen = []
+
+    def _summarize(**kwargs):
+        seen.append((kwargs.get("depth"), kwargs.get("deadline")))
+        return (f"summary d{kwargs.get('depth', 0)}", 0)
+
+    monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", _summarize)
+    engine = _engine(tmp_path, name="deadline", condensation_fanin=2)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        parent_deadlines = [deadline for depth, deadline in seen if depth and depth > 0]
+        assert parent_deadlines
+        assert all(deadline is not None for deadline in parent_deadlines)
+    finally:
+        engine.shutdown()

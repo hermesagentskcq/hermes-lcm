@@ -346,3 +346,190 @@ def test_new_batch_skips_store_ids_already_canonical(tmp_path, monkeypatch):
         assert calls["n"] >= 1
     finally:
         engine.shutdown()
+
+
+def test_numeric_span_hole_does_not_retire_ready_batch(tmp_path, monkeypatch):
+    """A canonical id between min and max that the batch never claimed is a hole."""
+    monkeypatch.setattr(
+        "hermes_lcm.engine.summarize_with_escalation",
+        lambda **kwargs: ("leaf", 0),
+    )
+    engine = _engine(tmp_path, name="hole")
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        conn = engine._store.connection
+        leaves = conn.execute(
+            "SELECT pending_id, source_ids FROM pending_summary_nodes "
+            "WHERE batch_id = ? AND depth = 0",
+            (batch.batch_id,),
+        ).fetchall()
+        hole = None
+        for pending_id, raw in leaves:
+            ids = json.loads(raw)
+            if len(ids) < 2:
+                continue
+            hole = ids[1]
+            if hole in (batch.frontier_start_store_id, batch.frontier_end_store_id):
+                hole = None
+                continue
+            conn.execute(
+                "UPDATE pending_summary_nodes SET source_ids = ? WHERE pending_id = ?",
+                (json.dumps([sid for sid in ids if sid != hole]), pending_id),
+            )
+            break
+        assert hole is not None
+        derived = json.loads(
+            conn.execute(
+                "SELECT focus_derivation FROM compaction_batches WHERE batch_id = ?",
+                (batch.batch_id,),
+            ).fetchone()[0]
+        )
+        derived["derived_from_store_ids"] = [
+            sid for sid in derived.get("derived_from_store_ids") or [] if sid != hole
+        ]
+        conn.execute(
+            "UPDATE compaction_batches SET focus_derivation = ? WHERE batch_id = ?",
+            (json.dumps(derived), batch.batch_id),
+        )
+        _insert_canonical(engine, [hole])
+        conn.execute(
+            "UPDATE compaction_batches SET state = 'pending' WHERE batch_id = ?",
+            (batch.batch_id,),
+        )
+        conn.commit()
+
+        def boom(**kwargs):
+            raise AssertionError("a hole must not be summarized or force a new pass")
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", boom)
+        engine.prepare_background_compaction_once(messages)
+        state, reason = conn.execute(
+            "SELECT state, rejected_reason FROM compaction_batches WHERE batch_id = ?",
+            (batch.batch_id,),
+        ).fetchone()
+        assert state == "ready"
+        assert reason is None
+    finally:
+        engine.shutdown()
+
+
+def test_covered_batch_without_eligible_prefix_becomes_ready(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "hermes_lcm.engine.summarize_with_escalation",
+        lambda **kwargs: ("leaf", 0),
+    )
+    engine = _engine(tmp_path, name="covered")
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        conn = engine._store.connection
+        conn.execute(
+            "UPDATE compaction_batches SET state = 'pending', lease_expires_at = ? "
+            "WHERE batch_id = ?",
+            (time.time() + 30, batch.batch_id),
+        )
+        conn.commit()
+        monkeypatch.setattr(
+            engine, "_async_compaction_eligible_prefix", lambda *args, **kwargs: None
+        )
+
+        def boom(**kwargs):
+            raise AssertionError("covered batch must not be summarized again")
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", boom)
+        result = engine.prepare_background_compaction_once(messages)
+        assert result is not None
+        assert result.batch_id == batch.batch_id
+        assert result.state == "ready"
+        _state, _prepared, _expected, lease = _batch_row(engine, batch.batch_id)
+        assert lease is None
+    finally:
+        engine.shutdown()
+
+
+def test_new_batch_is_capped_at_max_leaves(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "hermes_lcm.engine.summarize_with_escalation",
+        lambda **kwargs: ("leaf", 0),
+    )
+    engine = _engine(
+        tmp_path,
+        name="cap",
+        leaf_chunk_tokens=5,
+        async_background_compaction_max_leaves_per_batch=1,
+    )
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        eligible = engine._async_compaction_eligible_prefix(messages)
+        assert eligible and len(eligible) >= 2
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch is not None
+        assert batch.expected_leaf_count == 1
+        assert batch.frontier_end_store_id < max(sid for _msg, sid in eligible)
+    finally:
+        engine.shutdown()
+
+
+def test_failure_budget_fails_batch_before_three_consecutive(tmp_path, monkeypatch):
+    engine = _engine(
+        tmp_path,
+        name="budget",
+        async_background_compaction_failure_budget_seconds=1,
+    )
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+
+        def fail(**kwargs):
+            raise RuntimeError("summarizer down")
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", fail)
+        first = engine.prepare_background_compaction_once(messages)
+        assert first.state == "pending"
+        conn = engine._store.connection
+        conn.execute(
+            "UPDATE compaction_batches SET failure_streak_started_at = ? WHERE batch_id = ?",
+            (time.time() - 30, first.batch_id),
+        )
+        conn.commit()
+        second = engine.prepare_background_compaction_once(messages)
+        state, _prepared, failure_count, lease = conn.execute(
+            "SELECT state, prepared_leaf_count, failure_count, lease_expires_at "
+            "FROM compaction_batches WHERE batch_id = ?",
+            (first.batch_id,),
+        ).fetchone()
+        assert state == "failed"
+        assert failure_count < 3
+        assert lease is None
+        assert second.state == "failed"
+    finally:
+        engine.shutdown()
+
+
+def test_leaf_token_count_is_summary_size_not_raw_chunk(tmp_path, monkeypatch):
+    from hermes_lcm.tokens import count_tokens
+
+    monkeypatch.setattr(
+        "hermes_lcm.engine.summarize_with_escalation",
+        lambda **kwargs: ("short", 0),
+    )
+    engine = _engine(tmp_path, name="tokens")
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        row = engine._store.connection.execute(
+            "SELECT summary, token_count, source_token_count FROM pending_summary_nodes "
+            "WHERE batch_id = ? AND depth = 0 LIMIT 1",
+            (batch.batch_id,),
+        ).fetchone()
+        assert row[1] == count_tokens(row[0])
+        assert row[2] > row[1]
+    finally:
+        engine.shutdown()

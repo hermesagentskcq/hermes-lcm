@@ -417,6 +417,8 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("async_background_compaction_stale_preparing_timeout_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_STALE_PREPARING_TIMEOUT_SECONDS", int),
     _EnvFieldSpec("async_background_compaction_debug_logging", "LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING", bool),
     _EnvFieldSpec("async_background_compaction_chunk_budget_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_CHUNK_BUDGET_SECONDS", int),
+    _EnvFieldSpec("async_background_compaction_max_leaves_per_batch", "LCM_ASYNC_BACKGROUND_COMPACTION_MAX_LEAVES_PER_BATCH", int),
+    _EnvFieldSpec("async_background_compaction_failure_budget_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_FAILURE_BUDGET_SECONDS", int),
 )
 
 _PARSER_BY_TYPE = {
@@ -789,6 +791,14 @@ class LCMConfig:
     # 0 (default) = one summary_timeout_ms, so a chunk gets at most one
     # primary+fallback chain before yielding to backoff.
     async_background_compaction_chunk_budget_seconds: int = 0
+    # Cap a new batch so a catch-up prefix can promote before the whole
+    # backlog is summarized. 0 means no cap (tests that need one batch).
+    async_background_compaction_max_leaves_per_batch: int = 8
+    # Wall-clock budget for one failure streak, separate from the
+    # consecutive failure_count of 3. A route that succeeds just often
+    # enough to reset the counter still stops once this elapses.
+    # 0 disables the budget.
+    async_background_compaction_failure_budget_seconds: int = 1800
 
     # -- Diagnostics ---
     # Field-level provenance for values loaded through from_env(). Manual
