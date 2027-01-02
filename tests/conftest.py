@@ -3,9 +3,19 @@
 Patches the plugin modules so they can be imported both as a package
 (relative imports during plugin loading) and directly during testing.
 """
+import os
 import sys
 import importlib
 from pathlib import Path
+
+
+def pytest_configure(config):  # noqa: ARG001 - normalize dir modes for all tests
+    # The SQLite artifact guard (sqlite_util) refuses parent directories
+    # writable by another user. Some shells set umask 0002, which makes
+    # test-created directories 0775 and trips that guard on every DB
+    # bind. Normalize to the conventional 022 so test-created dirs are
+    # 0755, matching CI. Production code is unchanged.
+    os.umask(0o022)
 
 # Make the repo root importable (for agent.context_engine etc.)
 repo_root = str(Path(__file__).resolve().parent.parent.parent.parent)

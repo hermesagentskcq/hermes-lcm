@@ -10676,7 +10676,13 @@ class TestEngineCompress:
         finally:
             instance.shutdown()
 
-        assert result == messages
+        # The reassembled carrier is prefixed with the handoff opening; the
+        # marker itself and the fresh tail are otherwise unchanged.
+        assert result[1:] == messages[1:]
+        assert result[0]["role"] == messages[0]["role"]
+        assert result[0]["content"] == (
+            lcm_engine.LCMEngine._ACTIVE_TASK_HANDOFF + "\n\n" + active_summary_marker
+        )
         assert len(nodes) == 1
         assert nodes[0].node_id == node_id
         assert instance._ingest_cursor == len(result)
@@ -10866,7 +10872,9 @@ class TestEngineCompress:
         result_contents = [msg.get("content") for msg in result]
 
         anchor_content = next(content for content in result_contents if latest_request in content)
-        assert anchor_content.startswith("[Current user objective preserved from compacted history]")
+        # The anchor rides inside the handoff-prefixed summary carrier.
+        assert anchor_content.startswith(lcm_engine.LCMEngine._ACTIVE_TASK_HANDOFF)
+        assert "[Current user objective preserved from compacted history]" in anchor_content
         assert stale_request not in "\n".join(result_contents)
         assert result_contents.index(anchor_content) < result_contents.index("I will inspect notifier handling.")
 

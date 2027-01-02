@@ -5626,6 +5626,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         self._is_context_summary_content(replay_text)
                         or replay_text_stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
                         or replay_text_stripped.startswith(_PRESERVED_TODO_CONTEXT_PREFIX)
+                        or self._is_replayed_context_scaffold_message(replay_msg)
                     ):
                         boundary_seen_synthetic_summary_before = True
                 compression_carried_active_placeholder = False
@@ -5701,6 +5702,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     or compression_carried_active_placeholder
                     or metadata_replayed_active_placeholder
                 )
+                if (
+                    self._is_replayed_context_scaffold_message(replay_msg)
+                    and str(replay_msg.get("role") or "") != "system"
+                ):
+                    # Assembled summary carriers (including handoff-prefixed
+                    # ones) are derived context, not durable history. Store
+                    # nothing for them; the boundary flag above already marks
+                    # the synthetic-summary boundary for placeholder ordinals.
+                    logger.debug("LCM ingest skipped replayed context scaffold message")
+                    continue
                 if (
                     ignored_original_messages[absolute_idx]
                     or generated_volatile_placeholder
@@ -6719,7 +6730,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     @staticmethod
     def _preserved_objective_context_content(message: Dict[str, Any]) -> str:
         content = text_content_for_pattern_matching(message.get("content")) or ""
-        return content if content.lstrip().startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) else ""
+        stripped = content.lstrip()
+        if stripped.startswith(LCMEngine._ACTIVE_TASK_HANDOFF):
+            stripped = stripped[len(LCMEngine._ACTIVE_TASK_HANDOFF):].lstrip()
+        return content if stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX) else ""
 
     def _sanitized_preserved_objective_context_content(self, message: Dict[str, Any]) -> str:
         preserved_objective = self._preserved_objective_context_content(message)
@@ -7070,13 +7084,23 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             if summary_budget is not None:
                 selected_parts = []
                 for part in summary_parts:
-                    candidate = "\n\n---\n\n".join(selected_parts + [part])
-                    candidate_msg = {"role": summary_role, "content": candidate}
+                    joined_candidate = "\n\n---\n\n".join(selected_parts + [part])
+                    # During overflow recovery the handoff is prepended to the
+                    # emitted carrier, so it must count against the recovery
+                    # cap; normal assembly keeps the historical accounting.
+                    candidate_content = joined_candidate
+                    if assembly_cap_override is not None and not joined_candidate.lstrip().startswith(
+                        self._ACTIVE_TASK_HANDOFF
+                    ):
+                        candidate_content = self._ACTIVE_TASK_HANDOFF + "\n\n" + joined_candidate
+                    candidate_msg = {"role": summary_role, "content": candidate_content}
                     if count_message_tokens(candidate_msg) > summary_budget:
                         # The preserved objective is the request that fell out of
                         # the tail. Keep it even when the leftover budget is 0
-                        # and drop older summary parts instead.
-                        if part == anchor_part and not selected_parts:
+                        # and drop older summary parts instead. Overflow
+                        # recovery (assembly_cap_override set) enforces the cap
+                        # strictly instead of keeping an over-cap anchor.
+                        if part == anchor_part and not selected_parts and assembly_cap_override is None:
                             selected_parts.append(part)
                         continue
                     selected_parts.append(part)
