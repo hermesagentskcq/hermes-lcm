@@ -1,6 +1,6 @@
 ---
 name: hermes-lcm
-description: Use, configure, diagnose, and retrieve exact evidence with the Hermes-LCM lossless context plugin.
+description: Use, configure, diagnose Hermes-LCM; retrieve evidence.
 ---
 
 # Hermes-LCM
@@ -18,11 +18,13 @@ Start here:
 Reference map:
 
 - Configuration and activation: `references/configuration.md`
+- Development and local test suite: `references/testing.md`
 - Architecture and data ownership: `references/architecture.md`
 - Diagnostics and safe operator workflow: `references/diagnostics.md`
 - Recall tools and routing: `references/recall-tools.md`
 - `/new`, session continuity, and `/lcm rotate`: `references/session-lifecycle.md`
 - Canonical runtime recall policy: `references/recall-policy.md`
+- Async/background compaction invariants (preparer, promotion, scheduler, doctor): `references/async-background-compaction.md`
 
 Working rules:
 
@@ -41,6 +43,8 @@ Working rules:
 - Use `lcm_compile_evidence` when a historical answer needs several named facets, exact operands, conflict handling, or latest-state selection; treat its semantic proposal as untrusted until the product returns validated evidence.
 - Keep default-off assertion, query-view, adaptive-retrieval, and destructive operator paths default-off unless the user explicitly asks to enable them.
 - Async/background compaction is implemented (U-AB-1…8) but **default-off**: `LCM_ASYNC_BACKGROUND_COMPACTION_ENABLED` (plus `*_WORKER_ENABLED` for scheduling) gates it; when disabled, `compress()` is synchronous end-to-end and no async tables are created. When enabled, a background preparer stages non-canonical pending leaf summaries over the oldest backlog outside the fresh tail, and `compress()` promotes a ready batch atomically (single `BEGIN IMMEDIATE` transaction) before falling back to the synchronous leaf loop. Prepared summaries are invisible to search/recall until promotion. `deferred_maintenance` is still not async — it only spreads debt across later turns. `docs/async-background-compaction.md` is the superseded design spike; the normative spec is `docs/ASYNC_BACKGROUND_COMPACTION_SPEC.md`. Verify state with `lcm_status` / `lcm_doctor` (`async_compaction` section) and the audit in `references/diagnostics.md` (Async/background support audit).
+- Before a cutover, run a fresh review pass against the spec's normative rules and re-verify the gate after any remediation; spot-check the reviewer's high-severity claims against the code with grep/reads first — a subagent report is a claim, not evidence. A suite at the pre-existing failure baseline is baseline-relative green, not green: prove the baseline with a stash comparison before claiming it, and require explicit operator approval for the cutover itself (pushing the branch is not a cutover). Details: `references/async-background-compaction.md` (Testing this feature).
+- Production code carries no test-only hooks (no `leave_state`-style parameters, no `_publish_failure_hook` attributes). Seed state with direct SQL inserts or monkeypatch a real dependency instead; a hook left in production is a behavior the next reviewer must trust blindly.
 - After changing `context_length` in provider config, restart the Hermes gateway — LCM caches the context length at session start and will use the stale value until restarted (the cache is populated on `update_model()` at bind time, not re-read from config on each compaction). All profiles share one gateway process on this install, so a restart from inside the gateway is blocked and would hit every profile; verify config/model changes with a fresh one-shot CLI chat under the profile's `HERMES_HOME` instead and leave the restart to the user (see `references/diagnostics.md`).
 - Do not change grok's `context.engine` away from `lcm`. Remote summary calls are `auxiliary.compression` (`xai-oauth` / `grok-4.7` / `reasoning_effort: low`). Switching the engine to `compressor` turns LCM off; it does not select the remote route.
 - Local glimmer chats do not summarize on glimmer, and they do not stay on `auxiliary.compression.provider: auto` (`auto` follows the main model, so the summary occupies the llama.cpp slots and the next chat re-prefills a cold prefix). Do not put `auxiliary.compression` in `/etc/hermes/config.yaml`. That overlay wins for every profile, including grok, and grok is remote-only: its own config compresses with `xai-oauth` / `grok-4.7`. Local profiles pin Tiiny in their own `config.yaml`. Whatever is loaded must have thinking off (`chat_template_kwargs.enable_thinking: false`, `reasoning_effort: none`). `reasoning_effort: low` leaves Qwen thinking, and that think block is what makes the summary slow and empty. Local profiles pin `thinkingmachines/Inkling-2-Mini` on Tiiny (256k, thinking unsupported). Do not point them back at `Qwen/Qwen3.6-35B-A3B` unless that id is the one `/v1/models` is actually serving and Inkling is not. Confirm the id is `running` before changing the pin. Inkling's image `server.sh` must keep `--cache-ram 2048`. `0` disables idle-slot reuse (`cached_tokens` stays 0 and every summary re-prefills). Do not mlock it and do not set cache-ram to -1: Pocket swap is already full, and 2048 MiB is the cap that stayed inside free RAM. To judge whether that summarizer is healthy right now, follow `references/diagnostics.md` (Summarizer health) — do not read the session's rough token count as the summary size.
