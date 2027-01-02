@@ -276,3 +276,18 @@ def test_config_parses_debug_logging_flag(monkeypatch, tmp_path):
     assert cfg.async_background_compaction_debug_logging is True
     monkeypatch.setenv("LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING", "false")
     assert LCMConfig.from_env().async_background_compaction_debug_logging is False
+
+
+def test_serialize_messages_tolerates_null_tool_calls(tmp_path):
+    """Stored rows deserialize with tool_calls=None (NULL column); the
+    summarizer's serializer must not iterate None (live regression:
+    every async prep chunk failed with 'NoneType' object is not iterable)."""
+    engine = _engine(tmp_path, worker_enabled=False)
+    try:
+        out = engine._serialize_messages([
+            {"role": "user", "content": "hello", "tool_calls": None},
+            {"role": "assistant", "content": "hi back", "tool_calls": None},
+        ])
+        assert "[USER]: hello" in out and "[ASSISTANT]: hi back" in out
+    finally:
+        engine.shutdown()
