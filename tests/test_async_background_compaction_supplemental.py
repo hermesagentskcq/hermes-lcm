@@ -212,3 +212,29 @@ def test_claim_does_not_skip_leased_but_idle_earliest_batch(tmp_path):
         assert resumed.state == "ready"
     finally:
         engine.shutdown()
+
+
+def test_bind_recovery_keeps_a_pass_owned_preparing_batch(tmp_path):
+    """S-3 must not demote a batch whose prepare pass is still running."""
+    engine = _engine(tmp_path, session_id="pass-owned", conversation_id="pass-owned")
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        engine._store._conn.execute(
+            "UPDATE compaction_batches SET state = 'preparing', lease_expires_at = ? "
+            "WHERE batch_id = ?",
+            (time.time() + 900, batch.batch_id),
+        )
+        engine._store._conn.commit()
+        engine._async_compaction_mark_pass(batch.batch_id)
+        engine._recover_async_compaction_on_bind()
+        state = engine._store._conn.execute(
+            "SELECT state FROM compaction_batches WHERE batch_id = ?",
+            (batch.batch_id,),
+        ).fetchone()[0]
+        assert state == "preparing"
+    finally:
+        engine._async_compaction_unmark_pass(batch.batch_id)
+        engine.shutdown()

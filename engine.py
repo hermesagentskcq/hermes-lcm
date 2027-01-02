@@ -1997,6 +1997,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         "message_count": len(attempt_chunk),
                     },
                     skip_primary=skip_primary,
+                    deadline=deadline,
                 )
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except Exception as exc:

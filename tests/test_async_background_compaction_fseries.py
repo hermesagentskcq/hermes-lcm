@@ -236,3 +236,96 @@ def test_claim_log_states_chunk_budget(tmp_path, capturing_summarizer, caplog):
         )
     finally:
         engine.shutdown()
+
+
+def test_summary_call_publishes_aux_host_deadline(monkeypatch):
+    """A full-budget timeout must not fall through to the auxiliary client's main-model fallback."""
+    import sys
+    import types
+
+    import hermes_lcm.escalation as escalation
+
+    seen = {}
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    def fake_deadline(deadline):
+        seen["deadline"] = deadline
+        return _Ctx()
+
+    def fake_call_llm(**kwargs):
+        seen["timeout"] = kwargs.get("timeout")
+        seen["now"] = time.monotonic()
+
+        class _Msg:
+            content = "ok"
+
+        class _Choice:
+            message = _Msg()
+
+        class _Resp:
+            choices = [_Choice()]
+
+        return _Resp()
+
+    aux = types.ModuleType("agent.auxiliary_client")
+    aux.call_llm = fake_call_llm
+    aux.aux_stream_deadline = fake_deadline
+    agent = sys.modules.get("agent")
+    if agent is None:
+        agent = types.ModuleType("agent")
+        monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux)
+    agent.auxiliary_client = aux
+
+    assert escalation._call_llm_for_summary("hello", 32, timeout=12.5) == "ok"
+    assert seen["timeout"] == 12.5
+    remaining = seen["deadline"] - seen["now"]
+    assert 12.0 < remaining <= 12.5
+
+
+def test_escalation_skips_l2_when_chunk_deadline_exhausted(monkeypatch):
+    import hermes_lcm.escalation as escalation
+
+    calls = []
+
+    def fake_chain(*_args, **kwargs):
+        calls.append(kwargs)
+        return None
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm_chain", fake_chain)
+    summary, level = escalation.summarize_with_escalation(
+        text="word " * 50,
+        source_tokens=100,
+        token_budget=20,
+        deadline=time.monotonic() - 1,
+    )
+    assert level == 3
+    assert summary
+    assert len(calls) == 1
+
+
+def test_summary_chain_does_not_start_next_model_after_deadline(monkeypatch):
+    import hermes_lcm.escalation as escalation
+
+    calls = []
+
+    def fake_invoke(*_args, **kwargs):
+        calls.append(kwargs.get("model"))
+        return None
+
+    monkeypatch.setattr(escalation, "_invoke_summary_llm", fake_invoke)
+    assert escalation._invoke_summary_llm_chain(
+        "prompt",
+        10,
+        model="primary",
+        fallback_models=["fallback"],
+        timeout=30,
+        deadline=time.monotonic() - 1,
+    ) is None
+    assert calls == []

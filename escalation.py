@@ -257,7 +257,22 @@ def _call_llm_for_summary(prompt: str | list[dict[str, str]], max_tokens: int,
         apply_lcm_model_route(call_kwargs, model)
         if timeout is not None:
             call_kwargs["timeout"] = timeout
-        response = call_llm(**call_kwargs)
+        # The auxiliary client falls back to the main model after a full-budget
+        # timeout. That second call is outside the chunk budget and kept the
+        # only worker busy for minutes after Tiiny had already timed out.
+        # Publishing the same budget as the host deadline makes the recovery
+        # ladder raise instead of starting it.
+        if timeout is not None and float(timeout) > 0:
+            from agent.auxiliary_client import aux_stream_deadline
+
+            # A few milliseconds inside the HTTP timeout, so a client that
+            # reports the timeout a hair early still counts as the budget
+            # being spent. Successful calls return well before this.
+            host_deadline = time.monotonic() + float(timeout) - 0.05
+            with aux_stream_deadline(host_deadline):
+                response = call_llm(**call_kwargs)
+        else:
+            response = call_llm(**call_kwargs)
         content = response.choices[0].message.content
         if not isinstance(content, str):
             content = str(content) if content else ""
@@ -334,6 +349,7 @@ def _invoke_summary_llm_chain(
     model: str = "",
     fallback_models: list[str] | tuple[str, ...] | None = None,
     timeout: float | None = None,
+    deadline: float | None = None,
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     accepts_result: Callable[[str], bool] | None = None,
@@ -344,6 +360,9 @@ def _invoke_summary_llm_chain(
         return None
     skipped = 0
     for candidate_model in chain:
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.debug("LCM summary chain stopped: chunk deadline exhausted")
+            break
         if circuit_breaker is not None and not circuit_breaker.allows(candidate_model):
             skipped += 1
             logger.warning(
@@ -359,12 +378,19 @@ def _invoke_summary_llm_chain(
                 "deferring to deterministic fallback"
             )
             break
+        call_timeout = timeout
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.debug("LCM summary chain stopped: chunk deadline exhausted")
+                break
+            call_timeout = remaining if timeout is None else min(float(timeout), remaining)
         try:
             result = _invoke_summary_llm(
                 prompt,
                 max_tokens,
                 model=candidate_model,
-                timeout=timeout,
+                timeout=call_timeout,
             )
         except Exception as exc:
             logger.warning("LLM summarization failed: %s", exc)
@@ -623,6 +649,7 @@ def summarize_with_escalation(
     spend_guard: "SummarySpendGuard | None" = None,
     source_provenance: Mapping[str, Any] | None = None,
     skip_primary: bool = False,
+    deadline: float | None = None,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -649,11 +676,20 @@ def summarize_with_escalation(
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
         skip_primary=skip_primary,
+        deadline=deadline,
     )
 
     if l1_result:
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
         return l1_result, 1
+
+    # The chunk budget was spent on L1. Do not start L2: that is another
+    # full provider call after the deadline the rescue already treats as
+    # exhausted. L3 is local and still converges.
+    if deadline is not None and time.monotonic() >= deadline:
+        l3_result = _deterministic_truncate(text, l3_truncate_tokens)
+        logger.debug("L2 skipped: chunk deadline exhausted; L3 truncation (%d tokens)", count_tokens(l3_result))
+        return l3_result, 3
 
     # F-2: if the primary route's circuit is open, do not re-enter it
     # at L2 — fall through to deterministic L3 instead of burning a
@@ -685,6 +721,7 @@ def summarize_with_escalation(
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
         skip_primary=skip_primary,
+        deadline=deadline,
     )
 
     if l2_result:

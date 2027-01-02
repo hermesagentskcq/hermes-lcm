@@ -466,3 +466,27 @@ def test_foreground_compression_proceeds_when_prep_is_leased_but_idle(tmp_path, 
         assert engine._last_compression_noop_reason != "async compaction worker is summarizing"
     finally:
         engine.shutdown()
+
+
+def test_foreground_compression_blocked_by_another_sessions_inflight(tmp_path, monkeypatch):
+    """The summarizer is process-wide. Another session must not start a leaf call."""
+    first = _engine(tmp_path, session_id="inflight-a", conversation_id="inflight-a")
+    second = _engine(tmp_path, session_id="inflight-b", conversation_id="inflight-b")
+    try:
+        messages = _messages()
+        second.ingest(messages)
+        first._async_compaction_mark_inflight("other-session-batch")
+        calls = {"n": 0}
+
+        def _summarize(**_kwargs):
+            calls["n"] += 1
+            return ("foreground summary", 0)
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", _summarize)
+        second.compress(messages, current_tokens=second.threshold_tokens + 1)
+        assert calls["n"] == 0
+        assert second._last_compression_noop_reason == "async compaction worker is summarizing"
+    finally:
+        first._async_compaction_unmark_inflight("other-session-batch")
+        first.shutdown()
+        second.shutdown()

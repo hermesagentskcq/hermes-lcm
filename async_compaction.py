@@ -29,6 +29,21 @@ from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
+# Process-wide, not per engine. Each session has its own engine, but they
+# share one auxiliary summarizer. An instance set lets another session's
+# compress() start a second call while a worker is already inside one.
+_ASYNC_COMPACTION_INFLIGHT: Dict[str, Any] = {
+    "lock": threading.Lock(),
+    "batch_ids": set(),
+    "blocks": 0,
+}
+# Set for the whole prepare pass, including the gap between chunks.
+# Bind recovery must not demote a batch this process is still writing.
+_ASYNC_COMPACTION_PASS_OWNED: Dict[str, Any] = {
+    "lock": threading.Lock(),
+    "batch_ids": set(),
+}
+
 # Async/background compaction debug logging (LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING).
 # Gated by a module flag rather than the host log level so enabling the
 # flag alone makes every decision fork, retry, and state transition in
@@ -388,18 +403,13 @@ class AsyncCompactionMixin:
     # -- in-flight summarizer tracking (S-2) -------------------------------
     # The prep lease (ABC-8) is a claim, refreshed before every chunk, so
     # a live lease means "batch claimed", not "summarizer in flight".
-    # Foreground blocking keys on this in-process set instead: it is set
-    # only around an actual summarizer invocation and cleared on every
-    # exit path, so a crashed worker can never leave a stale marker
-    # (the process dies with it). The process-wide cap (ABC-8) keeps
-    # foreground and worker in the same process, so an instance set
-    # is sufficient; no DB column or TTL is needed.
+    # Foreground blocking keys on the process-wide in-flight set: it is
+    # set only around an actual summarizer invocation and cleared on
+    # every exit path, so a crashed worker cannot leave a stale marker
+    # (the process dies with it). Engines are per session; the auxiliary
+    # route is not, so the set cannot live on the instance.
     def _async_compaction_inflight_state(self) -> Dict[str, Any]:
-        state = self.__dict__.get("_async_compaction_inflight")
-        if state is None:
-            state = {"lock": threading.Lock(), "batch_ids": set(), "blocks": 0}
-            self.__dict__["_async_compaction_inflight"] = state
-        return state
+        return _ASYNC_COMPACTION_INFLIGHT
 
     def _async_compaction_mark_inflight(self, batch_id: str) -> None:
         with self._async_compaction_inflight_state()["lock"]:
@@ -408,6 +418,108 @@ class AsyncCompactionMixin:
     def _async_compaction_unmark_inflight(self, batch_id: str) -> None:
         with self._async_compaction_inflight_state()["lock"]:
             self._async_compaction_inflight_state()["batch_ids"].discard(batch_id)
+
+    def _async_compaction_mark_pass(self, batch_id: str) -> None:
+        with _ASYNC_COMPACTION_PASS_OWNED["lock"]:
+            _ASYNC_COMPACTION_PASS_OWNED["batch_ids"].add(batch_id)
+
+    def _async_compaction_unmark_pass(self, batch_id: str) -> None:
+        with _ASYNC_COMPACTION_PASS_OWNED["lock"]:
+            _ASYNC_COMPACTION_PASS_OWNED["batch_ids"].discard(batch_id)
+
+    def _async_compaction_live_batch_ids(self) -> List[str]:
+        """Batches this process is summarizing or still inside a prep pass."""
+        with self._async_compaction_inflight_state()["lock"]:
+            live = set(self._async_compaction_inflight_state()["batch_ids"])
+        with _ASYNC_COMPACTION_PASS_OWNED["lock"]:
+            live.update(_ASYNC_COMPACTION_PASS_OWNED["batch_ids"])
+        return sorted(live)
+
+    def _async_compaction_drop_contained_leaves(self, conn, batch_id: str) -> int:
+        """Delete a depth-0 leaf whose source ids are contained in another.
+
+        A resume that re-chunks can persist a wider leaf over a short one.
+        The extra row makes ``prepared_leaf_count`` exceed expected, and the
+        duplicate ids can never pass promotion. Keep the wider leaf.
+        """
+        rows = conn.execute(
+            "SELECT pending_id, source_ids, depth FROM pending_summary_nodes "
+            "WHERE batch_id = ?",
+            (batch_id,),
+        ).fetchall()
+        leaves: List[Tuple[str, set]] = []
+        referenced: set[str] = set()
+        for row in rows:
+            pending_id = str(row["pending_id"])
+            try:
+                parsed = json.loads(row["source_ids"])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if int(row["depth"] or 0) > 0:
+                if isinstance(parsed, list):
+                    referenced.update(str(item) for item in parsed)
+                continue
+            if isinstance(parsed, list):
+                leaves.append((pending_id, {int(sid) for sid in parsed}))
+        drop: List[str] = []
+        for pending_id, ids in leaves:
+            if not ids or pending_id in referenced or pending_id in drop:
+                continue
+            for other_id, other in leaves:
+                if other_id == pending_id or other_id in drop:
+                    continue
+                if ids < other or (ids == other and pending_id > other_id):
+                    drop.append(pending_id)
+                    break
+        if not drop:
+            return 0
+        conn.executemany(
+            "DELETE FROM pending_summary_nodes WHERE pending_id = ?",
+            [(pending_id,) for pending_id in drop],
+        )
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM pending_summary_nodes "
+            "WHERE batch_id = ? AND depth = 0",
+            (batch_id,),
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE compaction_batches SET prepared_leaf_count = ?, updated_at = ? "
+            "WHERE batch_id = ?",
+            (int(remaining), time.time(), batch_id),
+        )
+        conn.commit()
+        _debug_log(
+            "async compaction: batch %s dropped %d contained leaf(s); prepared now %s",
+            batch_id, len(drop), remaining,
+        )
+        return len(drop)
+
+    def _async_compaction_leaf_cover_count(self, conn, batch_row) -> int:
+        """Leaf count when stored depth-0 rows cover the frontier exactly.
+
+        Returns 0 when the rows overlap, leave a gap, or miss an endpoint.
+        """
+        rows = conn.execute(
+            "SELECT source_ids FROM pending_summary_nodes "
+            "WHERE batch_id = ? AND depth = 0 "
+            "ORDER BY source_range_start_store_id, source_range_end_store_id",
+            (batch_row["batch_id"],),
+        ).fetchall()
+        flat: List[int] = []
+        for row in rows:
+            try:
+                flat.extend(int(sid) for sid in json.loads(row["source_ids"]))
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return 0
+        if (
+            not flat
+            or sorted(flat) != flat
+            or len(set(flat)) != len(flat)
+            or flat[0] != int(batch_row["frontier_start_store_id"])
+            or flat[-1] != int(batch_row["frontier_end_store_id"])
+        ):
+            return 0
+        return len(rows)
 
     def _async_compaction_foreground_summary_blocked(self) -> bool:
         """True only while a prep pass is inside a summarizer call.
@@ -835,6 +947,7 @@ class AsyncCompactionMixin:
             _debug_log("async compaction: prep skipped, no DB connection")
             return None
         previous_row_factory = None
+        pass_batch_id = None
         if not own_conn:
             previous_row_factory = conn.row_factory
             conn.row_factory = sqlite3.Row
@@ -953,30 +1066,47 @@ class AsyncCompactionMixin:
                 chunks = self._async_compaction_split_chunks(
                     eligible, int(batch_row["leaf_chunk_tokens"])
                 )
-                covered = {
-                    tuple(json.loads(row[0]))
-                    for row in conn.execute(
-                        "SELECT source_ids FROM pending_summary_nodes WHERE batch_id = ?",
-                        (batch_id,),
-                    ).fetchall()
-                }
+                self._async_compaction_drop_contained_leaves(conn, batch_id)
+                batch_row = conn.execute(
+                    "SELECT * FROM compaction_batches WHERE batch_id = ?",
+                    (batch_id,),
+                ).fetchone()
+                covered_ids: set[int] = set()
+                for (raw_ids,) in conn.execute(
+                    "SELECT source_ids FROM pending_summary_nodes "
+                    "WHERE batch_id = ? AND depth = 0",
+                    (batch_id,),
+                ).fetchall():
+                    try:
+                        covered_ids.update(int(sid) for sid in json.loads(raw_ids))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
                 pending_chunks = [
                     chunk for chunk in chunks
-                    if tuple(sid for _msg, sid in chunk) not in covered
+                    if any(sid not in covered_ids for _msg, sid in chunk)
                 ]
-                if not pending_chunks and int(batch_row["prepared_leaf_count"]) == int(batch_row["expected_leaf_count"]):
-                    self._async_compaction_refresh_coverage_hash(conn, batch_id)
-                    conn.execute(
-                        "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
-                        (now, batch_id),
-                    )
-                    conn.commit()
-                    return self._async_compaction_batch_summary(
+                if not pending_chunks and chunks:
+                    counts_match = int(batch_row["prepared_leaf_count"]) == int(batch_row["expected_leaf_count"])
+                    cover_count = 0 if counts_match else self._async_compaction_leaf_cover_count(conn, batch_row)
+                    if counts_match or cover_count:
+                        if cover_count:
+                            conn.execute(
+                                "UPDATE compaction_batches SET expected_leaf_count = ?, "
+                                "prepared_leaf_count = ? WHERE batch_id = ?",
+                                (cover_count, cover_count, batch_id),
+                            )
+                        self._async_compaction_refresh_coverage_hash(conn, batch_id)
                         conn.execute(
-                            "SELECT * FROM compaction_batches WHERE batch_id = ?",
-                            (batch_id,),
-                        ).fetchone()
-                    )
+                            "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
+                            (now, batch_id),
+                        )
+                        conn.commit()
+                        return self._async_compaction_batch_summary(
+                            conn.execute(
+                                "SELECT * FROM compaction_batches WHERE batch_id = ?",
+                                (batch_id,),
+                            ).fetchone()
+                        )
             else:
                 # ABC-6 monotonic prep frontier: never re-summarize a
                 # range covered by an active batch or already compacted.
@@ -1118,6 +1248,8 @@ class AsyncCompactionMixin:
             failure_count = int(batch_row["failure_count"] or 0)
             last_error = None
             next_retry_at = None
+            pass_batch_id = batch_id
+            self._async_compaction_mark_pass(batch_id)
             for chunk in pending_chunks:
                 # Shutdown cancellation (ABC-17): stop between chunks and
                 # hand the batch back as pending for a later pass.
@@ -1309,6 +1441,8 @@ class AsyncCompactionMixin:
             logger.exception("async background compaction preparation failed")
             return None
         finally:
+            if pass_batch_id is not None:
+                self._async_compaction_unmark_pass(pass_batch_id)
             # Arm a retry timer before releasing the connection so a
             # batch left waiting on a backoff is retried when the
             # backoff elapses, even with no further triggers.
@@ -2088,9 +2222,11 @@ class AsyncCompactionMixin:
                 # a live worker thread mid-chunk keeps its claim until
                 # the chunk completes; every other preparing row's
                 # owner is gone.
-                inflight = self._async_compaction_inflight_state()
-                with inflight["lock"]:
-                    live_batch_ids = sorted(inflight["batch_ids"])
+                # Skip batches this process still owns. In-flight covers the
+                # summarizer call; pass-owned covers the gap between chunks,
+                # where a bind on another session would otherwise demote a
+                # live preparing row and freeze its lease.
+                live_batch_ids = self._async_compaction_live_batch_ids()
                 if live_batch_ids:
                     placeholders = ",".join("?" * len(live_batch_ids))
                     reclaimed = conn.execute(
