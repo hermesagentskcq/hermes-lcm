@@ -543,3 +543,91 @@ change falls back to the insert-time snapshot check, S-1 falls back
 to the three local constructions, and S-2.2 falls back to the S-0
 lease-global block. Disabled installs are unaffected throughout
 (ABC-1).
+
+## Appendix F — Incident findings and fix plan: single-worker starvation by a slow summarizer chunk
+
+**Status:** Findings + plan only. No code change. Written during the
+post-restart monitoring hour (gateway restarted 19:16:04 on
+`04fbb78`); monitoring stopped at 19:31 when this was found.
+
+### Findings (observed 19:16–19:31, coder profile)
+
+- Batch `0785ced4` (stores 28733–28943, 5 leaves) was claimed at
+  19:16:40 and persisted leaf 1/5 at 19:18:25 and leaf 2/5 at
+  19:20:07. No leaf 3 has persisted since; the batch still shows
+  `state=pending, prepared_leaf_count=2, failure_count=0,
+  next_retry_at=NULL, last_error=NULL`.
+- The worker has not started any other job since: the scheduler is
+  process-wide with `_max_workers = 1` (ABC-8; the
+  `async_background_compaction_max_concurrent` env var is unset,
+  default 1). The 19:19:37 job for `local-c7e340…` was enqueued
+  and never started; later schedules for `local-0bbb…` logged
+  `schedule, key … active; storing follow-up`. All other pending
+  batches (`e34a35c1` 9/183, `e172a314` 3/73) are likewise
+  untouched — they are not in backoff; they are queued behind one
+  occupied worker.
+- The worker is inside `_summarize_leaf_chunk_with_rescue` for
+  leaf 3. `summarize_with_escalation` tried Tiiny
+  (`127.0.0.1:8072`, Inkling-2-Mini): `timed out after 300.0s`
+  at 19:25:07, fell back to the main model glimmer:30b
+  (`localhost:8081`): `timed out … all fallbacks exhausted`
+  at 19:30:07, then immediately re-entered Tiiny for the next
+  rescue attempt. Tiiny's `/v1/models` responds in ~10 ms (401
+  unauthenticated), so the endpoint is up; the *generation* for
+  this chunk exceeds the 300 s `auxiliary.compression.timeout`.
+- The rescue loop (`engine.py:1960`) retries up to 3 shrinking
+  attempts, and the preparer passes no `deadline`, so one chunk
+  can burn up to ~3 × (300 s primary + 300 s fallback) ≈ 30 min
+  before the preparer's §3.5(5) backoff path ever runs. No
+  failure is recorded until then, which is why the batch shows
+  `failure_count=0` while stalled.
+
+### Root cause
+
+The ABC-8 single-worker design serializes all conversations
+behind one summarizer call, and the shared auxiliary route's
+per-attempt fallback chain multiplies the wall-clock cost of a
+single slow chunk. A chunk that Tiiny cannot finish in 300 s
+therefore starves the whole backlog, instead of yielding the
+worker with backoff.
+
+### Fix plan (F-series)
+
+- **F-1 — Bound the chunk wall-clock budget (primary fix).**
+  Pass a per-chunk `deadline` from `prepare_background_compaction_once`
+  into `_summarize_leaf_chunk_with_rescue` (the parameter already
+  exists and caps `timeout_seconds`), sized from a new
+  `async_background_compaction_chunk_budget_seconds` config field
+  (default: one primary attempt's timeout, i.e. `summary_timeout_ms`,
+  so a chunk gets one Tiiny attempt and at most one fallback
+  attempt, never three full chains). On deadline expiry the
+  rescue raises, the preparer records the failure and applies its
+  existing backoff (ABC-14/§3.5(5) unchanged), and the worker
+  moves on. Tests: fake summarizer that blocks past the deadline
+  → chunk fails, batch returns to `pending` with `next_retry_at`
+  set and `failure_count` incremented, and the next batch is
+  claimed; a fast summarizer is unaffected.
+- **F-2 — Do not re-enter a just-failed primary route in the
+  same chunk.** When `summarize_with_escalation` exhausts its
+  fallback chain, the rescue's next attempt should skip the
+  primary route (or the shared circuit breaker should trip on
+  timeout-exhaustion, per ABC-14) instead of re-issuing the same
+  300 s request. Tests: after a Tiiny-timeout + fallback-timeout,
+  the second rescue attempt does not call Tiiny again.
+- **F-3 — Surface the stall.** Add `last_error`/`failure_count`
+  updates on deadline expiry (F-1 already does this via the
+  preparer path) and a DEBUG log line at claim time stating the
+  chunk budget, so a future stall is diagnosable from logs
+  without DB inspection. Tests: status shows the failure after a
+  deadline-expired chunk.
+- **F-4 — Consider (decision only, do not implement without
+  evidence):** raising `max_concurrent` above 1 or per-conversation
+  workers (S-5's rejection stands — one Tiiny route). Only
+  revisit if F-1/F-2 leave the backlog draining slower than the
+  foreground fresh-tail pressure, measured over a full hour of
+  the F-1 build.
+
+Sequencing: F-1 first (it alone bounds the worst case), then F-2,
+then F-3; F-4 only on measurement. Each lands with tests and a
+full async-suite pass, and none changes ABC-1, ABC-8, ABC-14,
+or the §7 gate.
