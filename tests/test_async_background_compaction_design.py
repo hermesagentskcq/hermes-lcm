@@ -402,7 +402,12 @@ def test_promotion_ignores_stale_insert_time_coverage_hash(tmp_path):
 
 
 def test_foreground_compression_does_not_summarize_while_worker_is_preparing(tmp_path, monkeypatch):
-    """A live preparing batch owns the summarizer; compress() must not call it too."""
+    """A prep pass inside a summarizer call owns the route; compress() must not call it too.
+
+    S-2: blocking keys on the in-flight marker, not on the lease. The
+    batch is marked preparing with a live lease AND marked in-flight,
+    mirroring a worker actually inside a summarizer call.
+    """
     engine = _engine(tmp_path)
     try:
         messages = _messages()
@@ -415,6 +420,7 @@ def test_foreground_compression_does_not_summarize_while_worker_is_preparing(tmp
             (time.time() + 900, batch.batch_id),
         )
         engine._store._conn.commit()
+        engine._async_compaction_mark_inflight(batch.batch_id)
 
         calls = {"n": 0}
 
@@ -429,5 +435,34 @@ def test_foreground_compression_does_not_summarize_while_worker_is_preparing(tmp
         assert compacted == messages or engine._last_compression_status == "noop"
         assert engine._last_compression_noop_reason == "async compaction worker is summarizing"
         assert engine._dag.get_session_node_count(engine.current_session_id) == 0
+        assert engine.get_async_compaction_status()["foreground_blocks_total"] >= 1
+    finally:
+        engine._async_compaction_unmark_inflight(batch.batch_id)
+        engine.shutdown()
+
+
+def test_foreground_compression_proceeds_when_prep_is_leased_but_idle(tmp_path, monkeypatch):
+    """S-2: a live lease alone (leased-but-idle between chunks) must not block.
+
+    The batch is preparing with an unexpired lease but no in-flight
+    marker, so compress() may summarize; the noop reason must not be
+    the async-worker block.
+    """
+    engine = _engine(tmp_path)
+    try:
+        messages = _messages()
+        engine.ingest(messages)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch.state == "ready"
+        engine._store._conn.execute(
+            "UPDATE compaction_batches SET state = 'preparing', lease_expires_at = ? "
+            "WHERE batch_id = ?",
+            (time.time() + 900, batch.batch_id),
+        )
+        engine._store._conn.commit()
+
+        assert engine._async_compaction_foreground_summary_blocked() is False
+        engine.compress(messages, current_tokens=engine.threshold_tokens + 1)
+        assert engine._last_compression_noop_reason != "async compaction worker is summarizing"
     finally:
         engine.shutdown()

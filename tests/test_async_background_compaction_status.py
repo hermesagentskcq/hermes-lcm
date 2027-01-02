@@ -29,6 +29,7 @@ ZERO_COUNTS = {
     "oldest_pending_age_seconds": None,
     "last_rejected_reason": None,
     "last_error": None,
+    "foreground_blocks_total": 0,
 }
 
 

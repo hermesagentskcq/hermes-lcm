@@ -351,6 +351,9 @@ def async_compaction_zero_counts(*, enabled: bool = False, worker_enabled: bool 
         "oldest_pending_age_seconds": None,
         "last_rejected_reason": None,
         "last_error": None,
+        # S-2: foreground compress() calls that no-opped because a prep
+        # pass was inside a summarizer call (in-flight, not just leased).
+        "foreground_blocks_total": 0,
     }
 
 
@@ -382,29 +385,48 @@ class AsyncCompactionMixin:
             return False
         return {row[0] for row in rows} == {"compaction_batches", "pending_summary_nodes"}
 
-    def _async_compaction_foreground_summary_blocked(self) -> bool:
-        """True when a live prep pass already owns the shared summarizer.
+    # -- in-flight summarizer tracking (S-2) -------------------------------
+    # The prep lease (ABC-8) is a claim, refreshed before every chunk, so
+    # a live lease means "batch claimed", not "summarizer in flight".
+    # Foreground blocking keys on this in-process set instead: it is set
+    # only around an actual summarizer invocation and cleared on every
+    # exit path, so a crashed worker can never leave a stale marker
+    # (the process dies with it). The process-wide cap (ABC-8) keeps
+    # foreground and worker in the same process, so an instance set
+    # is sufficient; no DB column or TTL is needed.
+    def _async_compaction_inflight_state(self) -> Dict[str, Any]:
+        state = self.__dict__.get("_async_compaction_inflight")
+        if state is None:
+            state = {"lock": threading.Lock(), "batch_ids": set(), "blocks": 0}
+            self.__dict__["_async_compaction_inflight"] = state
+        return state
 
-        ``compress()`` must not start a synchronous leaf summary then: the
-        worker is inside the same auxiliary route, and waiting behind it
-        blocks the turn until ``auxiliary.compression.timeout``. A stale
-        preparing row (lease already expired) does not count; bind recovery
-        will reclaim it and the foreground pass may summarize.
+    def _async_compaction_mark_inflight(self, batch_id: str) -> None:
+        with self._async_compaction_inflight_state()["lock"]:
+            self._async_compaction_inflight_state()["batch_ids"].add(batch_id)
+
+    def _async_compaction_unmark_inflight(self, batch_id: str) -> None:
+        with self._async_compaction_inflight_state()["lock"]:
+            self._async_compaction_inflight_state()["batch_ids"].discard(batch_id)
+
+    def _async_compaction_foreground_summary_blocked(self) -> bool:
+        """True only while a prep pass is inside a summarizer call.
+
+        ``compress()`` must not start a synchronous leaf summary then:
+        the worker is inside the same auxiliary route, and waiting
+        behind it blocks the turn until ``auxiliary.compression.timeout``.
+        A live lease alone (leased-but-idle between chunks) does not
+        block: the shared guard/circuit (ABC-14) still gates both
+        paths, and the foreground may proceed between leaves.
         """
         if not self._async_compaction_enabled():
             return False
-        conn = self._async_compaction_conn()
-        if conn is None or not self._async_compaction_tables_exist(conn):
-            return False
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM compaction_batches WHERE state = 'preparing' "
-                "AND lease_expires_at IS NOT NULL AND lease_expires_at >= ? LIMIT 1",
-                (time.time(),),
-            ).fetchone()
-        except Exception:
-            return False
-        return row is not None
+        state = self._async_compaction_inflight_state()
+        with state["lock"]:
+            if not state["batch_ids"]:
+                return False
+            state["blocks"] += 1
+            return True
 
     def _async_compaction_scope(self):
         """(WHERE clause, params) scoping counts to the current conversation."""
@@ -476,6 +498,10 @@ class AsyncCompactionMixin:
             ).fetchone()
             if row:
                 status["last_error"] = row[0]
+
+            inflight = self._async_compaction_inflight_state()
+            with inflight["lock"]:
+                status["foreground_blocks_total"] = int(inflight["blocks"])
 
             return status
         except Exception:
@@ -692,7 +718,7 @@ class AsyncCompactionMixin:
         on the batch at insert time: source rows can change in place before a
         chunk is summarized, and the leaf hashes are the contract.
         """
-        pairs: List[Tuple[int, str]] = []
+        by_id: Dict[int, str] = {}
         for row in leaf_rows:
             try:
                 source_ids = json.loads(row["source_ids"])
@@ -705,12 +731,16 @@ class AsyncCompactionMixin:
                 or len(source_ids) != len(hashes)
             ):
                 return None
-            pairs.extend((int(sid), str(digest)) for sid, digest in zip(source_ids, hashes))
-        if not pairs:
+            for sid, digest in zip(source_ids, hashes):
+                # Dedupe by store id (sorted(set(...)) parity with the live
+                # hash); a conflicting digest for the same id is malformed.
+                if sid in by_id and by_id[sid] != str(digest):
+                    return None
+                by_id[int(sid)] = str(digest)
+        if not by_id:
             return None
-        pairs.sort()
         return hashlib.sha256(
-            "\n".join(digest for _sid, digest in pairs).encode("utf-8")
+            "\n".join(by_id[sid] for sid in sorted(by_id)).encode("utf-8")
         ).hexdigest()
 
     def _async_compaction_refresh_coverage_hash(self, conn, batch_id: str) -> None:
@@ -838,15 +868,43 @@ class AsyncCompactionMixin:
             )
             conn.commit()
 
+            # S-4: never spend the worker on a later batch while the
+            # earliest unpromoted batch for this conversation is
+            # leased-but-idle. Promotion requires the lifecycle
+            # frontier to equal the batch start, so later work cannot
+            # publish first anyway; wait for its lease to lapse (the
+            # expired-reclaim above then flips it to pending).
+            earliest = conn.execute(
+                "SELECT batch_id, state, lease_expires_at FROM compaction_batches "
+                "WHERE conversation_id = ? AND state IN ('pending', 'failed', 'preparing') "
+                "ORDER BY frontier_start_store_id ASC, frontier_end_store_id ASC, "
+                "created_at ASC LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            if (
+                earliest is not None
+                and earliest["state"] == "preparing"
+                and earliest["lease_expires_at"] is not None
+                and earliest["lease_expires_at"] >= now
+            ):
+                _debug_log(
+                    "async compaction: earliest batch %s is leased-but-idle; "
+                    "not claiming a later batch for conversation %s",
+                    earliest["batch_id"], conversation_id,
+                )
+                return None
+
             # Resumable batches honour the retry backoff (§3.5(5)): a
             # pending/failed batch whose next_retry_at is still in the
             # future is not retried yet. Preparing rows are excluded here;
-            # expired ones were reclaimed above.
+            # expired ones were reclaimed above. Frontier order, not
+            # creation order, so the earliest unpromoted range goes first.
             resumable = conn.execute(
                 "SELECT * FROM compaction_batches WHERE conversation_id = ? "
                 "AND state IN ('pending', 'failed') "
                 "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
-                "ORDER BY created_at ASC LIMIT 1",
+                "ORDER BY frontier_start_store_id ASC, frontier_end_store_id ASC, "
+                "created_at ASC LIMIT 1",
                 (conversation_id, now),
             ).fetchone()
 
@@ -959,11 +1017,16 @@ class AsyncCompactionMixin:
                 source_rows = self._async_compaction_source_rows(
                     conn, [sid for _msg, sid in eligible]
                 )
-                identity_hashes = [
-                    self._async_compaction_identity_hash(row) for row in source_rows
-                ]
+                identity_by_id = {
+                    row["store_id"]: self._async_compaction_identity_hash(row)
+                    for row in source_rows
+                }
+                # Same canonicalization as the stored-leaf and live hashes:
+                # identity hashes ordered by sorted(set(source_ids)).
                 coverage_hash = hashlib.sha256(
-                    "\n".join(identity_hashes).encode("utf-8")
+                    "\n".join(
+                        identity_by_id[sid] for sid in sorted(set(identity_by_id))
+                    ).encode("utf-8")
                 ).hexdigest()
                 focus_topic = self._derive_auto_focus_topic(
                     [msg for msg, _sid in eligible]
@@ -1108,6 +1171,7 @@ class AsyncCompactionMixin:
                         self._schedule_pre_compaction_assertions(chunk_messages)
                 except Exception:
                     logger.exception("async background compaction side work failed; continuing prep")
+                self._async_compaction_mark_inflight(batch_id)
                 try:
                     _attempted, _source_tokens, summary_text, _level, _attempts = (
                         self._summarize_leaf_chunk_with_rescue(
@@ -1136,6 +1200,8 @@ class AsyncCompactionMixin:
                         batch_id, failure_count, new_state, backoff, last_error,
                     )
                     break
+                finally:
+                    self._async_compaction_unmark_inflight(batch_id)
 
                 source_rows = self._async_compaction_source_rows(conn, chunk_store_ids)
                 identity_hashes = [
@@ -1992,12 +2058,38 @@ class AsyncCompactionMixin:
 
                 ensure_async_compaction_tables(conn)
                 now = time.time()
-                reclaimed = conn.execute(
-                    "UPDATE compaction_batches SET state = 'pending', updated_at = ? "
-                    "WHERE state = 'preparing' AND lease_expires_at IS NOT NULL "
-                    "AND lease_expires_at < ?",
-                    (now, now),
-                ).rowcount
+                # S-3: reclaim every preparing batch, including unexpired
+                # leases. Bind runs on a fresh process (restart/session
+                # start), which by definition holds no lease; the owner
+                # of an unexpired lease died with the previous process,
+                # and waiting for lease expiry only idles the batch.
+                # This is safe under the process-wide single-owner cap
+                # (ABC-8): worker threads in this process claim only
+                # via prepare_background_compaction_once, and the
+                # scheduler runs one job per key. The preparer-side
+                # reclaim below stays expired-only so a live worker
+                # thread is never stolen from mid-pass. Persisted
+                # leaves are kept; batches resume from them.
+                # Skip batches this process is actively summarizing:
+                # a live worker thread mid-chunk keeps its claim until
+                # the chunk completes; every other preparing row's
+                # owner is gone.
+                inflight = self._async_compaction_inflight_state()
+                with inflight["lock"]:
+                    live_batch_ids = sorted(inflight["batch_ids"])
+                if live_batch_ids:
+                    placeholders = ",".join("?" * len(live_batch_ids))
+                    reclaimed = conn.execute(
+                        "UPDATE compaction_batches SET state = 'pending', updated_at = ? "
+                        f"WHERE state = 'preparing' AND batch_id NOT IN ({placeholders})",
+                        (now, *live_batch_ids),
+                    ).rowcount
+                else:
+                    reclaimed = conn.execute(
+                        "UPDATE compaction_batches SET state = 'pending', updated_at = ? "
+                        "WHERE state = 'preparing'",
+                        (now,),
+                    ).rowcount
                 # No promotion path has run yet, so a promoting row cannot
                 # have committed a canonical effect; return it to ready
                 # for revalidation at promotion (U-AB-4).

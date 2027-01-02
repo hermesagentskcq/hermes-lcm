@@ -280,3 +280,266 @@ def drain_async_compaction(self, timeout: float | None = None) -> bool
 ## Appendix D — Test matrix
 
 The 12 scenarios in `tests/test_async_background_compaction_design.py` map as follows: default-disabled → U-AB-1/U-AB-2; pending invisibility → U-AB-3; stale source / live config / summary route / threshold rejection → U-AB-4; foreground race → U-AB-4; failure backoff → U-AB-3; restart recovery → U-AB-3/U-AB-5; all-or-nothing and rollback → U-AB-4; status/doctor counts → U-AB-2. Worker triggering, sealed condensation, and side-work migration add the integration tests listed in §6.
+
+## Appendix E — Supplemental plan: post-review improvements (S-series)
+
+**Status:** S-0 landed in `a44d41a`; S-1 through S-4 implemented on
+top of it (async suite 86 passed; full suite 3,206 passed, 1
+skipped). No `ABC-n` rule above is amended. The S-series implements
+improvements found in the review of commit `a44d41a` (promotion
+trusting persisted leaf hashes; foreground `compress()` no-op while
+a prep lease is live). That review verified the fix live in the
+installed plugin: new tests pass, full async suite 80 passed, and
+the one live rejection (`f8e99d75`, `source_identity_mismatch`) was
+recomputed against the live DB as a true positive (116 unique source
+ids, 0 mismatches at review time; the row had differed transiently
+during replay re-ingest, which is exactly what the check is for).
+
+**Provenance (second source session):** the fixes were diagnosed and
+applied in session `local-44718bcc3d978428dcf556c169c07e7ed6a60b8dac1a12a97ac6dca87c2cde0d`
+(profile `grok`, 419 messages), which traced the 2027-01-01 18:10
+hang to the same two bugs: ready batch `f8e99d75` rejected in 160 ms
+with `source_identity_mismatch` (116/116 leaf hashes matched live
+rows), then a synchronous Tiiny summary contended with the background
+worker on the same summary route and hit the 300 s auxiliary timeout.
+The fix was pushed as `a44d41a` (full:
+`a44d41aa19fdae176e71750e11e53c1f0d390164`) —
+`fix(async): promote leaf hashes and skip foreground summary while
+preparing` — to branch `cutover/async-background-compaction`, with
+`pytest tests/test_async_background_compaction_*.py` → 80 passed.
+The post-restart follow-ups in that session (stale lease after a
+process death; worker claiming a later batch while an earlier one is
+leased-but-idle) are S-3/S-4 below. The earlier
+`'NoneType' object is not iterable` failures seen before the 18:06
+restart were already fixed in the then-running process; no commit
+attributing that fix appears in the session, so it is recorded here
+only as un-attributed background, not as an S-unit.
+
+**Worktree alignment:** the installed plugin
+(`~/.hermes/plugins/hermes-lcm`) is a linked worktree of this same
+repo on `cutover/async-background-compaction`; this worktree was
+fast-forwarded to the same tip (`a44d41a`) so both copies match
+before S-1–S-4 were implemented. S-1 and S-2 do not amend the §7
+cutover gate.
+
+**Invariants preserved by every S-unit:** ABC-1 (disabled = inert, no
+tables, no prep, no promotion), ABC-3 (background never mutates
+canonical state), ABC-8 (one active claim per frontier range, lease
+reclaim), ABC-10/ABC-11 (single-transaction promotion; per-leaf
+identity-hash check remains authoritative), ABC-14 (shared circuit
+breaker / spend guard). Each S-unit is independently revertible and
+lands with its tests; a unit is not done until its tests **and** the
+full async suite pass.
+
+### S-0 — Port the `a44d41a` promotion and foreground-block semantics into the branch (landed in `a44d41a`)
+
+1. Add `_async_compaction_stored_leaf_coverage_hash` (name may follow
+   local convention): recompute the coverage hash from the persisted
+   depth-0 leaves' `source_identity_hashes` (in source-id order), not
+   from `source_coverage_hash` snapshotted at batch insert. Promotion
+   compares the live recomputed hash against this stored-leaf hash.
+   A source row that changed in place between batch insert and leaf
+   summarization must not by itself reject a good batch; the existing
+   per-leaf hash check (`async_compaction.py:1383–1389`) stays
+   authoritative underneath.
+2. Refresh `source_coverage_hash` from leaf hashes in the same
+   `UPDATE … SET state = 'ready'` statement (one commit) at **both**
+   ready transitions: the resume/no-pending-chunks path
+   (`async_compaction.py:690–701`) and the final path
+   (`async_compaction.py:959–963`). Do not refresh it in a separate
+   write that a crash could split from the `ready` transition.
+3. Add the foreground block to the leaf-pass loop in
+   `_compress_impl` (checked before a leaf summarizer call, following
+   the existing fresh-tail break pattern at `compaction.py:600–605`):
+   while any `preparing` batch has an unexpired lease, break with
+   `noop_reason = "async compaction worker is summarizing"`. Expired
+   leases never block. Promotion (`compaction.py:486`) is unaffected
+   and still runs first.
+
+Tests: in-place source-row change between insert and summarize →
+batch promotes; transient change at promotion time → `source_identity_mismatch`
+rejection, no canonical nodes, foreground falls back synchronously;
+coverage-hash refresh on both ready paths; foreground no-op during a
+live lease and proceeds after lease expiry; full async suite green
+(the 80 tests that passed live).
+
+### S-1 — Canonicalize the coverage-hash inputs (dedup + single helper)
+
+The review noted the stored-leaf hash did not dedupe store ids the way
+the live hash does (`sorted(set(...))`). Audit found three hash
+constructions that must agree exactly: insert-time
+(`async_compaction.py:963–972`), stored-leaf (`async_compaction.py:713`), and live
+(`async_compaction.py:1691–1708`).
+
+1. Dedupe and sort with `sorted(set(...))` in the stored-leaf helper,
+   matching the live hash.
+2. Unify the three sites on one canonicalization helper (hash over
+   identity hashes ordered by `sorted(set(source_ids))`). The helper
+   must produce byte-identical hashes to today for unique, already
+   ordered inputs — no existing batch may change meaning.
+3. Dedup must **not** mask duplicates: the existing
+   unsorted/duplicate rejection at `async_compaction.py:1665`
+   (`pending_coverage_gap`) stays authoritative and runs before any
+   hash comparison. The dedup is belt-and-braces for the helper only.
+
+Tests: helper unit test — duplicate source ids hash identically to the
+deduped input; duplicate/unsorted leaf coverage still rejects via
+`pending_coverage_gap`, not via hash mismatch; insert-time, stored,
+and live hashes agree for a normal batch.
+
+### S-2 — Block the foreground only while the worker is actually summarizing
+
+Problem: the S-0 foreground block is global — any conversation's live
+lease no-ops `compress()` everywhere, including other profiles. That
+was defensible in review (the auxiliary summary route is
+process-wide), but the lease is refreshed before every chunk
+(`async_compaction.py:1122–1130`), so a live lease means "batch
+claimed", not "summarizer in flight": a long prep (e.g. 183 leaves)
+blocks foreground compression for the whole batch, including the
+idle time between leaves. Keying the block by conversation alone
+would **not** fix this if the route/guard are process-wide, so do
+not do that as the first move.
+
+1. **S-2.1 Audit and instrument (no behaviour change).** Confirm from
+   code whether the summary route, circuit breaker, and spend guard
+   are process-wide singletons or per-conversation. Add diagnostics
+   only: foreground-block count and cumulative blocked time, holder
+   `conversation_id`/`session_id`, lease age at block time, and
+   whether the shared guard/circuit was tripped. Surface in the
+   existing `async_compaction` status section (§3.8); keep
+   `noop_reason` as the foreground-visible signal.
+2. **S-2.2 Decision gate.** Record one decision, with the S-2.1
+   evidence: (a) **in-flight-only blocking** (recommended target):
+   track an in-flight marker set only around the actual summarizer
+   invocation in the preparer chunk loop and cleared on every exit
+   path (success, failure, guard yield, shutdown); the foreground
+   blocks only while the marker is set. The lease stays purely a
+   claim/reclaim mechanism (ABC-8). Between leaves the foreground
+   may proceed, and ABC-14's shared guard/circuit still gates both
+   paths. (b) **Keep lease-global blocking** if the audit shows
+   interleaving is unsafe even between leaves; then the improvement
+   is limited to the S-2.1 visibility plus a documented maximum
+   expected block duration tied to `stale_preparing_timeout_seconds`.
+   Do not implement (a) and (b) together.
+3. **Crash safety for (a):** the in-flight marker must be bounded by
+   the same lease expiry — a crashed worker leaves no marker that
+   blocks longer than its lease, and recovery (§3.6) clears stale
+   markers. No new TTL, table, or config field unless S-2.1 shows
+   one is required, and then via `ENV_FIELD_SPECS` (ABC-18).
+
+Tests (for (a)): another conversation's `compress()` proceeds while a
+prep is leased but between leaves; it no-ops while a summarizer call
+is in flight; expired lease never blocks; same-conversation prep
+still blocks during its own in-flight call; guard-tripped foreground
+still converges through its existing rescue levels (ABC-14); shutdown
+and simulated crash clear the marker within lease expiry. If (b) is
+chosen, tests assert the global behaviour is unchanged and the new
+diagnostics report holder/age correctly.
+
+### S-3 — Reclaim preparing leases whose owner process is gone, on startup
+
+Problem (observed live after the 18:33:49 restart): recovery reclaims
+only `preparing` batches with `lease_expires_at < now`
+(`async_compaction.py:2046` bind recovery, and the preparer-side reclaim at
+`async_compaction.py:861`, whose comment states live-leased rows
+are never taken over). Batch `e34a35c1` was 9/183 with a lease held
+by the dead process until 18:47:14; both recovery passes reclaimed
+0 stale preparing rows, so the batch sat idle for ~14 minutes even
+though nothing could refresh its lease.
+
+1. **S-3.1 Deployment assumption first.** Confirm whether a second
+   live gateway process can hold leases against the same DB. If
+   not (the process-wide `max_concurrent = 1` cap in ABC-8 already
+   assumes one summarizer owner), a fresh process holds no lease
+   by definition, and startup recovery may reclaim *all*
+   `preparing` rows, unexpired or not. If multiple processes are
+   possible, do not do that: add an owner token issued at claim and
+   refreshed with the lease, and reclaim only unexpired leases
+   whose owner token is not this process and has not refreshed
+   within one lease interval. Record which path was taken.
+2. Reclaim returns the batch to `pending` (existing semantics;
+   persisted leaves are kept and resumed, ABC-6/ABC-8) and logs
+   `bind recovery reclaimed N stale preparing` with the batch ids,
+   so the reclaim is visible in the same log line operators already
+   watch. Do not touch `ready`/`promoting` handling.
+3. Interaction with S-0/S-2: a reclaimed lease also unblocks the
+   foreground (no unexpired lease remains) — that is intended, and
+   the foreground still runs promotion first (`compaction.py:486`).
+
+Tests: restart with an unexpired `preparing` lease → batch returns
+to `pending` and is resumed from its persisted leaves, no duplicate
+leaves; restart with a lease still held by a live second process
+(multi-process path only) → lease untouched; reclaim count/log
+present; `ready` batches unaffected.
+
+### S-4 — Claim in frontier order; do not skip a leased-but-idle earlier batch
+
+Problem (same incident): the resumable query picks
+`ORDER BY created_at ASC LIMIT 1` (pre-S-4, now `frontier_start_store_id` order at `async_compaction.py:906`),
+not frontier order. After the restart the worker claimed
+`1f60d681` (0/16, store ids 25750–27511) while the earlier
+`e34a35c1` (9/183, ending at 25749) was leased-but-idle — and
+promotion requires the lifecycle frontier to equal the batch
+start, so the later batch cannot publish first anyway. The single
+worker spent its slot on unpromotable work for the whole time the
+earlier batch was idle.
+
+1. Claim selection must be ordered by frontier position
+   (`source_range_start_store_id`, then `source_range_end_store_id`)
+   within the conversation, so the earliest unpromoted batch is
+   always considered first.
+2. If the earliest unpromoted batch is `preparing` with an
+   unexpired lease (leased-but-idle, per S-2's distinction), the
+   worker must not claim a later batch for that conversation:
+   wait/poll with backoff (bounded by the lease expiry) and take
+   the earlier batch when its lease lapses or is reclaimed (S-3).
+   Claiming later batches in *other* conversations is unaffected
+   (subject to the process-wide cap).
+3. Keep the atomic conditional claim (ABC-8) unchanged; only the
+   candidate ordering and the skip rule change.
+
+Tests: earlier batch leased-but-idle + later batch pending → later
+batch is not claimed until the earlier batch is claimable; earlier
+batch promoted → later batch becomes claimable; claim order is by
+frontier start across created_at order; two conversations do not
+block each other under the cap.
+
+### S-5 — Recorded non-fix: one worker per session / raising `max_concurrent`
+
+The grok session considered one worker per session and raising
+`async_background_compaction_max_concurrent` above 1. Both were
+rejected on evidence, and this plan records the rejection so it is
+not re-litigated: the scheduler already keys work by
+`(conversation_id, session_id)` with one job per key, so a
+per-session worker still serializes `e34a35c1` and `1f60d681`
+(same session, frontier-ordered promotion); and the summarizer is
+a single Tiiny route, so parallel calls contend for one model —
+that contention is what produced the original 300 s timeout.
+ABC-8's process-wide cap stays 1. The multi-hour stall was
+catch-up on a frozen 183-leaf range created when async compaction
+was first enabled against ~3,800 unprepared messages; in steady
+state a batch is the messages just past the fresh tail (usually
+one leaf), and the remaining exposure is a single Tiiny call or
+one lease-expiry pause (~15 min worst case), not hours. A new
+large batch recurs only if the summarizer is down long enough for
+another huge unprepared prefix to grow, or async compaction is
+enabled on another already-backlogged session — check the backlog
+before enabling on a new session.
+
+### S-series sequencing
+
+| ID | Unit | Depends on | Gate |
+|---|---|---|---|
+| S-0 | Port `a44d41a` semantics (stored-leaf hash, ready-refresh, foreground block) | — | Required for branch/live equivalence; not a §7 change |
+| S-1 | Coverage-hash canonicalization (dedup + one helper) | S-0 | Optional improvement; non-gating |
+| S-2.1 | Shared-route audit + block diagnostics | S-0 | Optional; no behaviour change |
+| S-2.2 | In-flight-only (or confirmed lease-global) foreground block | S-2.1 | Optional; decision recorded in this appendix when made |
+| S-3 | Startup reclaim of owner-dead preparing leases | S-0 | Optional improvement; non-gating |
+| S-4 | Frontier-ordered claiming; no skipping a leased-but-idle earlier batch | S-3 | Optional improvement; non-gating |
+| S-5 | Recorded non-fix: per-session workers / `max_concurrent` > 1 | — | Decision only; ABC-8 cap stays 1 |
+
+Rollback for any S-unit: revert that unit alone; S-0's promotion
+change falls back to the insert-time snapshot check, S-1 falls back
+to the three local constructions, and S-2.2 falls back to the S-0
+lease-global block. Disabled installs are unaffected throughout
+(ABC-1).
