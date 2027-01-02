@@ -3,7 +3,8 @@
 ## Setup
 
 - Create the venv with `uv sync`, then `uv pip install pytest numpy`. CI installs pytest and numpy directly; `pyproject.toml` has no `dev` dependency group, so `uv sync --group dev` fails.
-- The real host at `~/.hermes/hermes-agent` cannot be imported locally (missing `ruamel`). Replicate the CI stub at the repo root: `mkdir -p agent`, an empty `agent/__init__.py`, and an `agent/context_engine.py` stub. Add `/agent/` and `/.venv/` to `.git/info/exclude` so the stub and venv never get committed.
+- The real host at `~/.hermes/hermes-agent` cannot be imported locally (missing `ruamel`). Replicate the CI stub at the repo root: `mkdir -p agent`, an empty `agent/__init__.py`, and an `agent/context_engine.py` stub (copy the class from `.github/workflows/ci.yml`). Add `/agent/` and `/.venv/` to `.git/info/exclude` so the stub and venv never get committed.
+- `tests/conftest.py` swallows every submodule import error. A missing `agent` stub therefore fails collection as `cannot import name 'LCMEngine'`, not `ModuleNotFoundError: agent`. Recreate the stub before debugging `engine.py`.
 - Revert `uv.lock` churn after `uv sync` (`git checkout -- uv.lock`) before staging anything.
 
 ## Running
