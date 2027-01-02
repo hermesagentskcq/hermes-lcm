@@ -1951,6 +1951,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         attempt_chunk = list(initial_chunk)
         max_attempts = 3
         attempt_number = 0
+        skip_primary = False
         id_to_store_id = (
             store_id_map
             if store_id_map is not None
@@ -1995,14 +1996,22 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         "store_ids": source_store_ids,
                         "message_count": len(attempt_chunk),
                     },
+                    skip_primary=skip_primary,
                 )
                 return attempt_chunk, source_tokens, summary_text, level, attempt_number
             except Exception as exc:
+                # F-1: once the chunk deadline has passed, do not start
+                # another attempt — yield to the caller's backoff.
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
                 if attempt_number >= max_attempts or not self._is_retry_worthy_leaf_summary_error(exc):
                     raise
                 smaller_chunk = self._next_leaf_rescue_chunk(attempt_chunk, source_tokens)
                 if not smaller_chunk or len(smaller_chunk) >= len(attempt_chunk):
                     raise
+                # F-2: the next attempt must not re-enter the primary
+                # route that just failed; fallbacks (or L3) only.
+                skip_primary = True
                 logger.warning(
                     "LCM leaf summarization retrying with smaller oldest chunk after retry-worthy failure: %s (attempt %d/%d, %d→%d messages)",
                     exc,

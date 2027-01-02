@@ -416,6 +416,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("async_background_compaction_retry_backoff_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_RETRY_BACKOFF_SECONDS", int),
     _EnvFieldSpec("async_background_compaction_stale_preparing_timeout_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_STALE_PREPARING_TIMEOUT_SECONDS", int),
     _EnvFieldSpec("async_background_compaction_debug_logging", "LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING", bool),
+    _EnvFieldSpec("async_background_compaction_chunk_budget_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_CHUNK_BUDGET_SECONDS", int),
 )
 
 _PARSER_BY_TYPE = {
@@ -784,6 +785,10 @@ class LCMConfig:
     async_background_compaction_retry_backoff_seconds: int = 300
     async_background_compaction_stale_preparing_timeout_seconds: int = 900
     async_background_compaction_debug_logging: bool = False
+    # Per-chunk wall-clock budget for background prep (Appendix F, F-1).
+    # 0 (default) = one summary_timeout_ms, so a chunk gets at most one
+    # primary+fallback chain before yielding to backoff.
+    async_background_compaction_chunk_budget_seconds: int = 0
 
     # -- Diagnostics ---
     # Field-level provenance for values loaded through from_env(). Manual

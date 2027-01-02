@@ -1093,11 +1093,24 @@ class AsyncCompactionMixin:
                     (batch_id,),
                 ).fetchone()
                 pending_chunks = chunks
+            # F-1 (Appendix F): bound each chunk's wall-clock budget so a
+            # slow summarizer yields the single worker to backoff instead
+            # of burning three full primary+fallback chains. Default: one
+            # summary_timeout_ms.
+            _chunk_budget_configured = getattr(
+                self._config, "async_background_compaction_chunk_budget_seconds", 0
+            )
+            chunk_budget_seconds = (
+                float(_chunk_budget_configured)
+                if _chunk_budget_configured and float(_chunk_budget_configured) > 0
+                else self._config.summary_timeout_ms / 1000
+            )
             _debug_log(
                 "async compaction: preparing batch %s (%s..%s, expected %s leaves, "
-                "prepared %s, %d chunk(s) this pass)",
+                "prepared %s, %d chunk(s) this pass, chunk budget %.0fs)",
                 batch_id, batch_row["frontier_start_store_id"], batch_row["frontier_end_store_id"],
                 batch_row["expected_leaf_count"], batch_row["prepared_leaf_count"], len(pending_chunks),
+                chunk_budget_seconds,
             )
             focus_topic = batch_row["focus_topic"]
             previous_pending_id = None
@@ -1177,6 +1190,7 @@ class AsyncCompactionMixin:
                         self._summarize_leaf_chunk_with_rescue(
                             chunk_messages,
                             focus_topic=chunk_focus,
+                            deadline=time.monotonic() + chunk_budget_seconds,
                             store_id_map={id(msg): sid for msg, sid in chunk},
                         )
                     )

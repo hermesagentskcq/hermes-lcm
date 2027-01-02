@@ -315,13 +315,14 @@ _HISTORICAL_HEADING_MARKERS = (
 )
 
 
-def _summary_model_chain(primary_model: str = "", fallback_models: list[str] | tuple[str, ...] | None = None) -> list[str]:
+def _summary_model_chain(primary_model: str = "", fallback_models: list[str] | tuple[str, ...] | None = None, *, skip_primary: bool = False) -> list[str]:
     chain: list[str] = []
-    for model in [primary_model, *(fallback_models or [])]:
+    candidates = list(fallback_models or []) if skip_primary else [primary_model, *(fallback_models or [])]
+    for model in candidates:
         normalized = (model or "").strip()
         if normalized not in chain:
             chain.append(normalized)
-    if not chain:
+    if not chain and not skip_primary:
         chain.append("")
     return chain
 
@@ -336,8 +337,11 @@ def _invoke_summary_llm_chain(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     accepts_result: Callable[[str], bool] | None = None,
+    skip_primary: bool = False,
 ) -> Optional[str]:
-    chain = _summary_model_chain(model, fallback_models)
+    chain = _summary_model_chain(model, fallback_models, skip_primary=skip_primary)
+    if not chain:
+        return None
     skipped = 0
     for candidate_model in chain:
         if circuit_breaker is not None and not circuit_breaker.allows(candidate_model):
@@ -618,6 +622,7 @@ def summarize_with_escalation(
     circuit_breaker: SummaryCircuitBreaker | None = None,
     spend_guard: "SummarySpendGuard | None" = None,
     source_provenance: Mapping[str, Any] | None = None,
+    skip_primary: bool = False,
 ) -> tuple[str, int]:
     """Run 3-level escalation. Returns (summary, level_used).
 
@@ -643,11 +648,21 @@ def summarize_with_escalation(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
+        skip_primary=skip_primary,
     )
 
     if l1_result:
         logger.debug("L1 summarization succeeded (%d tokens)", count_tokens(l1_result))
         return l1_result, 1
+
+    # F-2: if the primary route's circuit is open, do not re-enter it
+    # at L2 — fall through to deterministic L3 instead of burning a
+    # second full primary+fallback chain on a route already known bad.
+    if circuit_breaker is not None and not circuit_breaker.allows(model):
+        logger.debug("L2 skipped: primary route circuit open (%s)", model or _DEFAULT_ROUTE_KEY)
+        l3_result = _deterministic_truncate(text, l3_truncate_tokens)
+        logger.debug("L3 deterministic truncation (%d tokens)", count_tokens(l3_result))
+        return l3_result, 3
 
     # Level 2: aggressive bullets at reduced budget
     l2_budget = int(token_budget * l2_budget_ratio)
@@ -669,6 +684,7 @@ def summarize_with_escalation(
         circuit_breaker=circuit_breaker,
         spend_guard=spend_guard,
         accepts_result=lambda result: count_tokens(result) < source_tokens,
+        skip_primary=skip_primary,
     )
 
     if l2_result:

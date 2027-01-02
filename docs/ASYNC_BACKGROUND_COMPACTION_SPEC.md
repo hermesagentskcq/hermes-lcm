@@ -546,9 +546,14 @@ lease-global block. Disabled installs are unaffected throughout
 
 ## Appendix F — Incident findings and fix plan: single-worker starvation by a slow summarizer chunk
 
-**Status:** Findings + plan only. No code change. Written during the
-post-restart monitoring hour (gateway restarted 19:16:04 on
-`04fbb78`); monitoring stopped at 19:31 when this was found.
+**Status:** Implemented (F-1, F-2, F-3; F-4 decision-only). Tests:
+`tests/test_async_background_compaction_fseries.py` (8 passed); async
++ engine suites 852 passed; full suite 3,219 passed, 1 skipped.
+Written during the post-restart monitoring hour (gateway restarted
+19:16:04 on `04fbb78`); monitoring stopped at 19:31 when this was
+found. Code lands on `feat/async-background-compaction`; restart the
+gateway to load it — bind recovery reclaims any stale `preparing`
+batch left by the old process.
 
 ### Findings (observed 19:16–19:31, coder profile)
 
