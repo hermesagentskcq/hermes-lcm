@@ -73,6 +73,15 @@ Use after a session ID is known. It enumerates raw rows in chronological `store_
 
 Use Hermes `session_search` for host-tracked sessions that are not present in `lcm.db`.
 
+## Cross-profile sessions
+
+Each profile has its own `lcm.db` (`~/.hermes/lcm.db` for default, `~/.hermes/profiles/<name>/lcm.db` otherwise), and the recall tools only see the active profile's. A known `session_id` returning `total_messages: 0` is therefore a profile mismatch until proven otherwise.
+
+1. Confirm the miss with a read-only count in the default DB and every real profile DB (`sqlite3 -readonly <db> "SELECT count(*) FROM messages WHERE session_id='<id>';"`), excluding `cache/scratch/**` test DBs.
+2. Once located, either load it through the tools from that profile or query it read-only (`mode=ro`) for enumeration questions — paging `lcm_load_session` 200 rows at a time through thousands of messages is the slow path.
+3. For "what fixes were applied / what was decided" in a session, do not page the whole transcript: pull all `role='user'` rows, then assistant rows over ~200 chars (first line usually states the conclusion), and grep the full text for commit hashes and `N passed` / `N failed` mentions. Treat repeated identical assistant blocks as retries of the same answer, not separate fixes.
+4. If the user pastes a prior response as the source, take the pasted text as authoritative for what was said and verify only its claims (SHAs, test counts, "live" status) against the located session and the current tree — do not re-derive the list from the transcript.
+
 ## Time-bounded recall
 
 ### `lcm_recent`
