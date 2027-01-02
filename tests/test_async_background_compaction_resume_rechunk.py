@@ -238,3 +238,111 @@ def test_resume_without_eligible_prefix_hands_claim_back(tmp_path, monkeypatch):
         assert lease is None
     finally:
         engine.shutdown()
+
+
+def _set_lifecycle_frontier(engine, store_id: int) -> None:
+    conn = engine._store.connection
+    updated = conn.execute(
+        "UPDATE lcm_lifecycle_state SET current_frontier_store_id = ? "
+        "WHERE conversation_id = ? AND current_session_id = ?",
+        (store_id, engine.current_conversation_id, engine.current_session_id),
+    )
+    if updated.rowcount != 1:
+        conn.execute(
+            "INSERT INTO lcm_lifecycle_state "
+            "(conversation_id, current_session_id, current_frontier_store_id, updated_at) "
+            "VALUES (?, ?, ?, ?)",
+            (engine.current_conversation_id, engine.current_session_id, store_id, time.time()),
+        )
+    conn.commit()
+
+
+def _insert_canonical(engine, store_ids) -> None:
+    conn = engine._store.connection
+    conn.execute(
+        "INSERT INTO summary_nodes (session_id, depth, summary, token_count, "
+        "source_token_count, source_ids, source_type, created_at, earliest_at, "
+        "latest_at, expand_hint) VALUES (?, 0, 'already published', 3, 20, ?, "
+        "'messages', ?, NULL, NULL, '')",
+        (engine.current_session_id, json.dumps(list(store_ids)), time.time()),
+    )
+    conn.commit()
+
+
+def test_resume_behind_lifecycle_frontier_is_superseded(tmp_path, monkeypatch):
+    """A pending batch at or behind the lifecycle frontier must not be reclaimed forever."""
+    engine, messages, first = _first_pass_pending(tmp_path, monkeypatch)
+    try:
+        conn = engine._store.connection
+        end = conn.execute(
+            "SELECT frontier_end_store_id FROM compaction_batches WHERE batch_id = ?",
+            (first.batch_id,),
+        ).fetchone()[0]
+        _set_lifecycle_frontier(engine, int(end))
+
+        def boom(**kwargs):
+            raise AssertionError("summarizer must not run for a retired range")
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", boom)
+        result = engine.prepare_background_compaction_once(messages)
+        state = conn.execute(
+            "SELECT state FROM compaction_batches WHERE batch_id = ?",
+            (first.batch_id,),
+        ).fetchone()[0]
+        assert state == "superseded"
+        assert result is None or result.batch_id != first.batch_id
+    finally:
+        engine.shutdown()
+
+
+def test_resume_overlapping_canonical_sources_is_rejected_without_summary(tmp_path, monkeypatch):
+    engine, messages, first = _first_pass_pending(tmp_path, monkeypatch)
+    try:
+        conn = engine._store.connection
+        start, end = conn.execute(
+            "SELECT frontier_start_store_id, frontier_end_store_id FROM compaction_batches "
+            "WHERE batch_id = ?",
+            (first.batch_id,),
+        ).fetchone()
+        covered = list(range(int(start), int(end) + 1))
+        _insert_canonical(engine, covered)
+
+        def boom(**kwargs):
+            raise AssertionError("summarizer must not run for an overlapping range")
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", boom)
+        result = engine.prepare_background_compaction_once(messages)
+        state, reason = conn.execute(
+            "SELECT state, rejected_reason FROM compaction_batches WHERE batch_id = ?",
+            (first.batch_id,),
+        ).fetchone()
+        assert state == "rejected"
+        assert reason == "canonical_source_overlap"
+        assert result is None or result.batch_id != first.batch_id
+    finally:
+        engine.shutdown()
+
+
+def test_new_batch_skips_store_ids_already_canonical(tmp_path, monkeypatch):
+    engine = _engine(tmp_path, name="skipcan")
+    messages = _messages()
+    engine.ingest(messages)
+    try:
+        eligible = engine._async_compaction_eligible_prefix(messages)
+        assert eligible and len(eligible) >= 2
+        covered = eligible[0][1]
+        _insert_canonical(engine, [covered])
+        calls = {"n": 0}
+
+        def healthy(**kwargs):
+            calls["n"] += 1
+            return (f"leaf {calls['n']}", 0)
+
+        monkeypatch.setattr("hermes_lcm.engine.summarize_with_escalation", healthy)
+        batch = engine.prepare_background_compaction_once(messages)
+        assert batch is not None
+        assert covered not in batch.source_ids
+        assert batch.frontier_start_store_id != covered
+        assert calls["n"] >= 1
+    finally:
+        engine.shutdown()

@@ -1007,6 +1007,58 @@ class AsyncCompactionMixin:
                 )
                 return None
 
+            # A batch whose range is already behind the lifecycle frontier,
+            # or already intersects a published depth-0 node, can never
+            # promote. Leaving it pending makes it the earliest claim forever
+            # (live 0785ced4) and blocks a new batch for this session.
+            # Retire those before the claim. A range that is merely absent
+            # from this snapshot stays pending — eligibility can return.
+            canonical_ids = self._async_compaction_canonical_source_ids(conn, session_id)
+            frontier_row = conn.execute(
+                "SELECT current_frontier_store_id FROM lcm_lifecycle_state "
+                "WHERE conversation_id = ? AND current_session_id = ?",
+                (conversation_id, session_id),
+            ).fetchone()
+            lifecycle_frontier = int(frontier_row[0] or 0) if frontier_row else 0
+            while True:
+                stale = conn.execute(
+                    "SELECT * FROM compaction_batches WHERE conversation_id = ? "
+                    "AND state IN ('pending', 'failed') "
+                    "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
+                    "ORDER BY frontier_start_store_id ASC, frontier_end_store_id ASC, "
+                    "created_at ASC LIMIT 1",
+                    (conversation_id, now),
+                ).fetchone()
+                if stale is None:
+                    break
+                range_start = int(stale["frontier_start_store_id"])
+                range_end = int(stale["frontier_end_store_id"])
+                if range_end <= lifecycle_frontier:
+                    retire_state, retire_reason = "superseded", None
+                elif any(range_start <= sid <= range_end for sid in canonical_ids):
+                    retire_state, retire_reason = "rejected", "canonical_source_overlap"
+                else:
+                    break
+                if retire_state == "rejected":
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'rejected', "
+                        "rejected_reason = ?, lease_expires_at = NULL, updated_at = ? "
+                        "WHERE batch_id = ? AND state IN ('pending', 'failed')",
+                        (retire_reason, now, stale["batch_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'superseded', "
+                        "lease_expires_at = NULL, updated_at = ? "
+                        "WHERE batch_id = ? AND state IN ('pending', 'failed')",
+                        (now, stale["batch_id"]),
+                    )
+                conn.commit()
+                _debug_log(
+                    "async compaction: batch %s retired -> %s (%s)",
+                    stale["batch_id"], retire_state, retire_reason or "behind lifecycle frontier",
+                )
+
             # Resumable batches honour the retry backoff (§3.5(5)): a
             # pending/failed batch whose next_retry_at is still in the
             # future is not retried yet. Preparing rows are excluded here;
@@ -1139,6 +1191,11 @@ class AsyncCompactionMixin:
                     eligible = self._async_compaction_eligible_prefix(
                         messages, prep_frontier=frontier
                     )
+                # Drop store ids already published. A batch that includes
+                # them is rejected wholesale at promotion (canonical_source_overlap)
+                # after the summarizer has already been paid.
+                if canonical_ids and eligible:
+                    eligible = [pair for pair in eligible if pair[1] not in canonical_ids] or None
                 if not eligible:
                     _debug_log("async compaction: no eligible prefix for conversation %s; nothing to prepare", conversation_id)
                     return None
@@ -1657,6 +1714,29 @@ class AsyncCompactionMixin:
         return int(row[0]) if row else 0
 
     @staticmethod
+    def _async_compaction_canonical_source_ids(conn, session_id: str):
+        """Store ids already published as depth-0 canonical nodes for this session.
+
+        Promotion rejects a batch when any leaf source id is in this set.
+        Prep uses it to avoid summarizing that range again.
+        """
+        found: set[int] = set()
+        try:
+            rows = conn.execute(
+                "SELECT source_ids FROM summary_nodes WHERE session_id = ? AND depth = 0",
+                (session_id,),
+            ).fetchall()
+        except Exception:
+            return found
+        for row in rows:
+            raw = row["source_ids"] if hasattr(row, "keys") else row[0]
+            try:
+                found.update(int(sid) for sid in json.loads(raw))
+            except (TypeError, ValueError):
+                continue
+        return found
+
+    @staticmethod
     def _async_compaction_covered_leaf_ids(conn, batch_id: str):
         covered = set()
         for (source_ids_json,) in conn.execute(
@@ -2081,7 +2161,9 @@ class AsyncCompactionMixin:
         try:
             row = conn.execute(
                 "SELECT batch_id FROM compaction_batches WHERE conversation_id = ? "
-                "AND session_id = ? AND state = 'ready' ORDER BY created_at DESC LIMIT 1",
+                "AND session_id = ? AND state = 'ready' "
+                "ORDER BY frontier_start_store_id ASC, frontier_end_store_id ASC, "
+                "created_at ASC LIMIT 1",
                 (conversation_id, session_id),
             ).fetchone()
         except Exception:

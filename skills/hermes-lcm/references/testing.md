@@ -15,3 +15,5 @@
 ## Attributing failures
 
 - Before attributing a full-suite failure to your change, reproduce it on a clean tree (e.g. `git stash -u`, rerun the failing subset, restore). Pre-existing environment failures exist; only failures that appear with your change and not without it count as regressions.
+- A stash only isolates uncommitted work. Once your fix is committed (or rebased onto a moved base), isolate the base instead: `git worktree add /tmp/<repo>-base <base-sha>`, run the failing subset there, then `git worktree remove --force` it. A fresh worktree lacks the gitignored `agent/` import stub (and `.venv`), so copy `agent/` from the main worktree and symlink `.venv` first — otherwise collection fails with `cannot import name 'LCMEngine'` and tells you nothing about the code.
+- Prove new regression tests are RED before GREEN: stash only the implementation file (`git stash push -- <impl>.py`, leaving the test file in place), run the new tests and confirm every one fails, then `git stash pop`. Tests that pass on the old code prove nothing about the fix.

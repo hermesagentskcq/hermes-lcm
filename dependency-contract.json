@@ -43,6 +43,7 @@
       "imported_api": [
         "agent.context_engine.ContextEngine",
         "agent.auxiliary_client.call_llm",
+        "agent.auxiliary_client.aux_stream_deadline",
         "agent.context_compressor"
       ]
     },

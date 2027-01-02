@@ -263,14 +263,20 @@ def _call_llm_for_summary(prompt: str | list[dict[str, str]], max_tokens: int,
         # Publishing the same budget as the host deadline makes the recovery
         # ladder raise instead of starting it.
         if timeout is not None and float(timeout) > 0:
-            from agent.auxiliary_client import aux_stream_deadline
-
-            # A few milliseconds inside the HTTP timeout, so a client that
-            # reports the timeout a hair early still counts as the budget
-            # being spent. Successful calls return well before this.
-            host_deadline = time.monotonic() + float(timeout) - 0.05
-            with aux_stream_deadline(host_deadline):
+            try:
+                from agent.auxiliary_client import aux_stream_deadline
+            except ImportError:
+                # Hosts without the deadline API still summarize; they just
+                # cannot suppress the auxiliary client's main-model fallback
+                # after a full-budget timeout.
                 response = call_llm(**call_kwargs)
+            else:
+                # A few milliseconds inside the HTTP timeout, so a client that
+                # reports the timeout a hair early still counts as the budget
+                # being spent. Successful calls return well before this.
+                host_deadline = time.monotonic() + float(timeout) - 0.05
+                with aux_stream_deadline(host_deadline):
+                    response = call_llm(**call_kwargs)
         else:
             response = call_llm(**call_kwargs)
         content = response.choices[0].message.content
