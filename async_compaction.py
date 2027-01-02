@@ -29,6 +29,25 @@ from .tokens import count_message_tokens, count_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
+# Async/background compaction debug logging (LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING).
+# Gated by a module flag rather than the host log level so enabling the
+# flag alone makes every decision fork, retry, and state transition in
+# this feature visible in the logs. Synced from config once at engine
+# construction; _debug_log also honours a host-configured DEBUG level.
+_DEBUG_LOGGING = False
+
+
+def _set_debug_logging(enabled: bool) -> None:
+    global _DEBUG_LOGGING
+    _DEBUG_LOGGING = bool(enabled)
+    if _DEBUG_LOGGING and logger.getEffectiveLevel() > logging.DEBUG:
+        logger.setLevel(logging.DEBUG)
+
+
+def _debug_log(msg: str, *args: Any) -> None:
+    if _DEBUG_LOGGING or logger.isEnabledFor(logging.DEBUG):
+        logger.debug(msg, *args)
+
 _STATE_KEYS = {
     "pending": "pending_batches",
     "preparing": "preparing_batches",
@@ -137,16 +156,20 @@ class _AsyncCompactionScheduler:
     def _enqueue_locked(self, key, job, ctx, *, owner=None) -> bool:
         """Enqueue ``job`` under caller-captured ``ctx``. Condition held."""
         if key in self._queued_keys:
+            _debug_log("async compaction: schedule dedup, key %s already queued", key)
             self._track_owner_locked(key, owner)
             return True
         if key in self._active_keys:
+            _debug_log("async compaction: schedule, key %s active; storing follow-up", key)
             self._follow_up[key] = (job, ctx)
             self._track_owner_locked(key, owner)
             self._condition.notify_all()
             return True
         if len(self._jobs) >= self._max_pending_jobs:
+            _debug_log("async compaction: schedule deferred, queue full (%s)", key)
             logger.warning("async background compaction queue full; deferring %s", key)
             return False
+        _debug_log("async compaction: enqueued key %s (queue depth %d)", key, len(self._jobs) + 1)
         self._jobs.append((key, job, ctx))
         self._queued_keys.add(key)
         self._track_owner_locked(key, owner)
@@ -179,10 +202,12 @@ class _AsyncCompactionScheduler:
             previous = self._delayed.pop(key, None)
             if previous is not None:
                 previous[0].cancel()
+                _debug_log("async compaction: retry timer for %s re-armed (previous cancelled)", key)
             ctx = contextvars.copy_context()
             timer = threading.Timer(delay, self._fire_delayed, args=(key,))
             timer.daemon = True
             self._delayed[key] = (timer, job, ctx, owner)
+            _debug_log("async compaction: retry timer armed for %s in %.1fs", key, delay)
             timer.start()
             return True
 
@@ -190,10 +215,13 @@ class _AsyncCompactionScheduler:
         with self._condition:
             entry = self._delayed.pop(key, None)
             if entry is None:
+                _debug_log("async compaction: retry timer fired for %s but no entry (already consumed)", key)
                 return
             _timer, job, ctx, owner = entry
             if owner is not None and owner in self._cancelled_owners:
+                _debug_log("async compaction: retry timer for %s skipped, owner %r cancelled", key, owner)
                 return
+            _debug_log("async compaction: retry timer fired for %s, re-enqueueing", key)
             self._enqueue_locked(key, job, ctx, owner=owner)
 
     def drain_owner(self, owner, timeout: float | None = None) -> bool:
@@ -227,6 +255,8 @@ class _AsyncCompactionScheduler:
                 if entry[3] is owner or key in keys:
                     entry[0].cancel()
                     self._delayed.pop(key, None)
+                    _debug_log("async compaction: cancel_owner dropped retry timer for %s", key)
+            _debug_log("async compaction: cancel_owner %r dropped %d owned key(s)", owner, len(keys))
             self._condition.notify_all()
 
     def _run(self) -> None:
@@ -237,6 +267,7 @@ class _AsyncCompactionScheduler:
                 key, job, ctx = self._jobs.popleft()
                 self._queued_keys.discard(key)
                 self._active_keys.add(key)
+            _debug_log("async compaction: worker starting job for %s", key)
             while True:
                 try:
                     # Run under the context captured at schedule() time so
@@ -244,9 +275,12 @@ class _AsyncCompactionScheduler:
                     ctx.run(job)
                 except Exception:
                     logger.exception("async background compaction job failed for %s", key)
+                else:
+                    _debug_log("async compaction: worker finished job for %s", key)
                 with self._condition:
                     follow_up = self._follow_up.pop(key, None)
                     if follow_up is not None:
+                        _debug_log("async compaction: running stored follow-up for %s", key)
                         job, ctx = follow_up
                         self._condition.notify_all()
                         continue
@@ -285,6 +319,12 @@ class AsyncCompactionMixin:
 
     def _async_compaction_enabled(self) -> bool:
         return bool(getattr(self._config, "async_background_compaction_enabled", False))
+
+    def _apply_async_compaction_debug_logging(self) -> None:
+        """Sync the module debug flag from config (once, at construction)."""
+        _set_debug_logging(
+            bool(getattr(self._config, "async_background_compaction_debug_logging", False))
+        )
 
     def _async_compaction_conn(self):
         store = getattr(self, "_store", None)
@@ -626,25 +666,32 @@ class AsyncCompactionMixin:
         from live state (manual callers only).
         """
         if not self._async_compaction_enabled():
+            _debug_log("async compaction: prep skipped, feature disabled")
             return None
         if getattr(self, "current_session_ignored", False):
+            _debug_log("async compaction: prep skipped, session ignored")
             return None
         if getattr(self, "current_session_stateless", False):
+            _debug_log("async compaction: prep skipped, session stateless")
             return None
         bypass_check = getattr(self, "_bypasses_lcm_context_management", None)
         if callable(bypass_check) and bypass_check():
+            _debug_log("async compaction: prep skipped, session bypasses LCM context management")
             return None
         if not messages:
+            _debug_log("async compaction: prep skipped, no messages")
             return None
         conversation_id = getattr(self, "current_conversation_id", None)
         session_id = getattr(self, "current_session_id", None)
         if not conversation_id or not session_id:
+            _debug_log("async compaction: prep skipped, no conversation/session id")
             return None
 
         private_conn = self._async_compaction_private_conn()
         own_conn = private_conn is not None
         conn = private_conn if own_conn else self._async_compaction_conn()
         if conn is None:
+            _debug_log("async compaction: prep skipped, no DB connection")
             return None
         previous_row_factory = None
         if not own_conn:
@@ -694,6 +741,13 @@ class AsyncCompactionMixin:
 
             if resumable is not None:
                 batch_id = resumable["batch_id"]
+                _debug_log(
+                    "async compaction: resumable batch %s (state=%s, prepared %s/%s, "
+                    "failure_count=%s, next_retry_at=%s) for conversation %s",
+                    batch_id, resumable["state"], resumable["prepared_leaf_count"],
+                    resumable["expected_leaf_count"], resumable["failure_count"],
+                    resumable["next_retry_at"], conversation_id,
+                )
                 # Atomic claim (ABC-8): the conditional update wins only if
                 # the batch is still claimable and its backoff has elapsed.
                 cursor = conn.execute(
@@ -705,6 +759,7 @@ class AsyncCompactionMixin:
                 )
                 conn.commit()
                 if cursor.rowcount != 1:
+                    _debug_log("async compaction: claim lost for batch %s (rowcount=%s); another worker owns it", batch_id, cursor.rowcount)
                     return None
                 batch_row = conn.execute(
                     "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
@@ -780,12 +835,14 @@ class AsyncCompactionMixin:
                         messages, prep_frontier=frontier
                     )
                 if not eligible:
+                    _debug_log("async compaction: no eligible prefix for conversation %s; nothing to prepare", conversation_id)
                     return None
                 working_chunk = self._working_leaf_chunk_tokens(
                     count_messages_tokens([msg for msg, _sid in eligible])
                 )
                 chunks = self._async_compaction_split_chunks(eligible, working_chunk)
                 if not chunks:
+                    _debug_log("async compaction: eligible prefix produced no chunks for conversation %s", conversation_id)
                     return None
                 source_rows = self._async_compaction_source_rows(
                     conn, [sid for _msg, sid in eligible]
@@ -820,6 +877,7 @@ class AsyncCompactionMixin:
                     if active >= int(
                         getattr(self._config, "async_background_compaction_max_batches", 2)
                     ):
+                        _debug_log("async compaction: max_batches backpressure for conversation %s (active=%d)", conversation_id, active)
                         conn.rollback()
                         return None
                     conn.execute(
@@ -860,7 +918,12 @@ class AsyncCompactionMixin:
                     (batch_id,),
                 ).fetchone()
                 pending_chunks = chunks
-
+            _debug_log(
+                "async compaction: preparing batch %s (%s..%s, expected %s leaves, "
+                "prepared %s, %d chunk(s) this pass)",
+                batch_id, batch_row["frontier_start_store_id"], batch_row["frontier_end_store_id"],
+                batch_row["expected_leaf_count"], batch_row["prepared_leaf_count"], len(pending_chunks),
+            )
             focus_topic = batch_row["focus_topic"]
             previous_pending_id = None
             previous_summary_text = ""
@@ -879,6 +942,7 @@ class AsyncCompactionMixin:
                         (time.time(), batch_id),
                     )
                     conn.commit()
+                    _debug_log("async compaction: batch %s handed back as pending (owner cancelled)", batch_id)
                     break
                 # Refresh the claim lease so a long prep is not reclaimed
                 # mid-flight (ABC-8).
@@ -903,6 +967,13 @@ class AsyncCompactionMixin:
                         (time.time() + backoff, time.time(), batch_id),
                     )
                     conn.commit()
+                    _debug_log(
+                        "async compaction: batch %s paused by guard/circuit (spend_guard=%s, circuit=%s); "
+                        "pending, retry in %.0fs",
+                        batch_id, spend_guard.allows() if spend_guard is not None else "n/a",
+                        circuit_breaker.allows(self._config.summary_model) if circuit_breaker is not None else "n/a",
+                        backoff,
+                    )
                     break
                 chunk_messages = [msg for msg, _sid in chunk]
                 chunk_store_ids = sorted(sid for _msg, sid in chunk)
@@ -947,6 +1018,11 @@ class AsyncCompactionMixin:
                         (new_state, failure_count, last_error, next_retry_at, time.time(), batch_id),
                     )
                     conn.commit()
+                    _debug_log(
+                        "async compaction: batch %s chunk failed (failure_count=%d -> %s, "
+                        "retry in %.0fs): %s",
+                        batch_id, failure_count, new_state, backoff, last_error,
+                    )
                     break
 
                 source_rows = self._async_compaction_source_rows(conn, chunk_store_ids)
@@ -983,6 +1059,9 @@ class AsyncCompactionMixin:
                     (prepared, time.time(), batch_id),
                 )
                 conn.commit()
+                _debug_log("async compaction: batch %s leaf %d/%s persisted (store_ids %s..%s)",
+                           batch_id, prepared, batch_row["expected_leaf_count"],
+                           min(chunk_store_ids), max(chunk_store_ids))
                 batch_row = conn.execute(
                     "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
                 ).fetchone()
@@ -1014,10 +1093,12 @@ class AsyncCompactionMixin:
                     (time.time(), batch_id),
                 )
                 conn.commit()
+                _debug_log("async compaction: batch %s complete (%s/%s leaves) -> ready", batch_id, final_row["prepared_leaf_count"], final_row["expected_leaf_count"])
                 final_row = conn.execute(
                     "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
                 ).fetchone()
             elif final_row["state"] == "preparing":
+                _debug_log("async compaction: batch %s pass ended incomplete (%s/%s leaves) -> pending", batch_id, final_row["prepared_leaf_count"], final_row["expected_leaf_count"])
                 conn.execute(
                     "UPDATE compaction_batches SET state = 'pending', updated_at = ? WHERE batch_id = ?",
                     (time.time(), batch_id),
@@ -1570,13 +1651,16 @@ class AsyncCompactionMixin:
     def _attempt_async_compaction_promotion(self, messages) -> None:
         """compress() hook: promote one ready batch before synchronous work."""
         if not self._async_compaction_enabled():
+            _debug_log("async compaction: promotion skipped, feature disabled")
             return
         conversation_id = getattr(self, "current_conversation_id", None)
         session_id = getattr(self, "current_session_id", None)
         if not conversation_id or not session_id:
+            _debug_log("async compaction: promotion skipped, no conversation/session id")
             return
         conn = self._async_compaction_conn()
         if conn is None or not self._async_compaction_tables_exist(conn):
+            _debug_log("async compaction: promotion skipped, no DB connection/tables")
             return
         try:
             row = conn.execute(
@@ -1585,11 +1669,16 @@ class AsyncCompactionMixin:
                 (conversation_id, session_id),
             ).fetchone()
         except Exception:
+            _debug_log("async compaction: promotion lookup failed", exc_info=True)
             return
         if not row:
+            _debug_log("async compaction: promotion skipped, no ready batch for conversation %s", conversation_id)
             return
+        _debug_log("async compaction: attempting promotion of ready batch %s", row[0])
         try:
-            self.promote_prepared_compaction(row[0], messages)
+            result = self.promote_prepared_compaction(row[0], messages)
+            _debug_log("async compaction: promotion of batch %s -> promoted=%s reason=%r",
+                       row[0], getattr(result, "promoted", None), getattr(result, "reason", None))
         except Exception:
             logger.exception("async background compaction promotion failed; falling back")
 
@@ -1618,6 +1707,7 @@ class AsyncCompactionMixin:
                 (conversation_id, time.time()),
             ).fetchone()
             if not row or row[0] is None:
+                _debug_log("async compaction: retry arming: no pending/failed batch waiting on a backoff for conversation %s", conversation_id)
                 return
             delay = float(row[0]) - time.time()
             if delay <= 0:
@@ -1640,6 +1730,8 @@ class AsyncCompactionMixin:
                 delay,
                 owner=getattr(self, "_async_compaction_owner", self),
             )
+            _debug_log("async compaction: retry timer armed for conversation %s (earliest next_retry_at %.0fs from now)",
+                       conversation_id, delay)
         except Exception:
             logger.exception("async background compaction retry arming failed")
 
@@ -1651,17 +1743,23 @@ class AsyncCompactionMixin:
         and the immutable snapshot (ABC-16).
         """
         if not self._async_compaction_enabled() or not self._async_compaction_worker_enabled():
+            _debug_log("async compaction: schedule skipped (enabled=%s, worker_enabled=%s)",
+                       self._async_compaction_enabled(), self._async_compaction_worker_enabled())
             return
         if getattr(self, "current_session_ignored", False):
+            _debug_log("async compaction: schedule skipped, session ignored")
             return
         if getattr(self, "current_session_stateless", False):
+            _debug_log("async compaction: schedule skipped, session stateless")
             return
         bypass_check = getattr(self, "_bypasses_lcm_context_management", None)
         if callable(bypass_check) and bypass_check():
+            _debug_log("async compaction: schedule skipped, session bypasses LCM context management")
             return
         conversation_id = getattr(self, "current_conversation_id", None)
         session_id = getattr(self, "current_session_id", None)
         if not conversation_id or not session_id:
+            _debug_log("async compaction: schedule skipped, no conversation/session id")
             return
         messages = snapshot
         if messages is None:
@@ -1669,10 +1767,14 @@ class AsyncCompactionMixin:
                 session_id, after_store_id=0
             )
         if not messages:
+            _debug_log("async compaction: schedule skipped, no messages for session %s", session_id)
             return
         eligible = self._async_compaction_eligible_prefix(messages)
         if eligible is None:
+            _debug_log("async compaction: schedule skipped, no eligible prefix for conversation %s", conversation_id)
             return
+        _debug_log("async compaction: scheduling prep pass for conversation %s (%d eligible messages)",
+                   conversation_id, len(eligible))
         snapshot_copy = list(messages)
 
         def _job() -> None:
@@ -1771,21 +1873,23 @@ class AsyncCompactionMixin:
 
                 ensure_async_compaction_tables(conn)
                 now = time.time()
-                conn.execute(
+                reclaimed = conn.execute(
                     "UPDATE compaction_batches SET state = 'pending', updated_at = ? "
                     "WHERE state = 'preparing' AND lease_expires_at IS NOT NULL "
                     "AND lease_expires_at < ?",
                     (now, now),
-                )
+                ).rowcount
                 # No promotion path has run yet, so a promoting row cannot
                 # have committed a canonical effect; return it to ready
                 # for revalidation at promotion (U-AB-4).
-                conn.execute(
+                restored = conn.execute(
                     "UPDATE compaction_batches SET state = 'ready', updated_at = ? "
                     "WHERE state = 'promoting'",
                     (now,),
-                )
+                ).rowcount
                 conn.commit()
+                _debug_log("async compaction: bind recovery reclaimed %d stale preparing, restored %d promoting -> ready",
+                           reclaimed, restored)
             finally:
                 if own_conn and private_conn is not None:
                     private_conn.close()

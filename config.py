@@ -415,6 +415,7 @@ ENV_FIELD_SPECS: tuple[_EnvFieldSpec, ...] = (
     _EnvFieldSpec("async_background_compaction_max_concurrent", "LCM_ASYNC_BACKGROUND_COMPACTION_MAX_CONCURRENT", int),
     _EnvFieldSpec("async_background_compaction_retry_backoff_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_RETRY_BACKOFF_SECONDS", int),
     _EnvFieldSpec("async_background_compaction_stale_preparing_timeout_seconds", "LCM_ASYNC_BACKGROUND_COMPACTION_STALE_PREPARING_TIMEOUT_SECONDS", int),
+    _EnvFieldSpec("async_background_compaction_debug_logging", "LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING", bool),
 )
 
 _PARSER_BY_TYPE = {
@@ -782,6 +783,7 @@ class LCMConfig:
     async_background_compaction_max_concurrent: int = 1
     async_background_compaction_retry_backoff_seconds: int = 300
     async_background_compaction_stale_preparing_timeout_seconds: int = 900
+    async_background_compaction_debug_logging: bool = False
 
     # -- Diagnostics ---
     # Field-level provenance for values loaded through from_env(). Manual

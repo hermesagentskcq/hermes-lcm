@@ -239,3 +239,37 @@ def test_cancel_owner_cancels_delayed_retry():
     scheduler.cancel_owner("engine-1")
     time.sleep(0.4)
     assert fired == []
+
+
+def test_debug_flag_surfaces_scheduler_decisions(caplog):
+    """With LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING on, schedule and
+    retry-timer decisions appear in the log; the flag alone (no host
+    DEBUG level) must be enough."""
+    import logging
+
+    from hermes_lcm import async_compaction as ac
+
+    ac._set_debug_logging(True)
+    try:
+        scheduler = _AsyncCompactionScheduler()
+        done = []
+        caplog.clear()
+        scheduler.schedule_delayed(("db", "conv"), lambda: done.append(True), 0.1)
+        deadline = time.monotonic() + 5
+        while not done and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert done == [True]
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("retry timer armed" in m for m in messages), messages
+        assert any("retry timer fired" in m for m in messages), messages
+        assert any("enqueued key" in m for m in messages), messages
+    finally:
+        ac._set_debug_logging(False)
+
+
+def test_config_parses_debug_logging_flag(monkeypatch, tmp_path):
+    monkeypatch.setenv("LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING", "true")
+    cfg = LCMConfig.from_env()
+    assert cfg.async_background_compaction_debug_logging is True
+    monkeypatch.setenv("LCM_ASYNC_BACKGROUND_COMPACTION_DEBUG_LOGGING", "false")
+    assert LCMConfig.from_env().async_background_compaction_debug_logging is False
