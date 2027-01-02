@@ -1062,6 +1062,20 @@ class AsyncCompactionMixin:
                         upper_bound=int(batch_row["frontier_end_store_id"]),
                     )
                 if eligible is None:
+                    # Hand the claim back immediately: leaving the batch in
+                    # 'preparing' would strand it until the stale lease is
+                    # reclaimed by bind recovery.
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'pending', "
+                        "lease_expires_at = NULL, updated_at = ? "
+                        "WHERE batch_id = ? AND state = 'preparing'",
+                        (now, batch_id),
+                    )
+                    conn.commit()
+                    _debug_log(
+                        "async compaction: batch %s claim released "
+                        "(no eligible prefix on resume) -> pending", batch_id,
+                    )
                     return self._async_compaction_batch_summary(batch_row)
                 chunks = self._async_compaction_split_chunks(
                     eligible, int(batch_row["leaf_chunk_tokens"])
@@ -1071,42 +1085,33 @@ class AsyncCompactionMixin:
                     "SELECT * FROM compaction_batches WHERE batch_id = ?",
                     (batch_id,),
                 ).fetchone()
-                covered_ids: set[int] = set()
-                for (raw_ids,) in conn.execute(
-                    "SELECT source_ids FROM pending_summary_nodes "
-                    "WHERE batch_id = ? AND depth = 0",
-                    (batch_id,),
-                ).fetchall():
-                    try:
-                        covered_ids.update(int(sid) for sid in json.loads(raw_ids))
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        continue
-                pending_chunks = [
-                    chunk for chunk in chunks
-                    if any(sid not in covered_ids for _msg, sid in chunk)
-                ]
-                if not pending_chunks and chunks:
-                    counts_match = int(batch_row["prepared_leaf_count"]) == int(batch_row["expected_leaf_count"])
-                    cover_count = 0 if counts_match else self._async_compaction_leaf_cover_count(conn, batch_row)
-                    if counts_match or cover_count:
-                        if cover_count:
-                            conn.execute(
-                                "UPDATE compaction_batches SET expected_leaf_count = ?, "
-                                "prepared_leaf_count = ? WHERE batch_id = ?",
-                                (cover_count, cover_count, batch_id),
-                            )
-                        self._async_compaction_refresh_coverage_hash(conn, batch_id)
+                covered_ids = self._async_compaction_covered_leaf_ids(conn, batch_id)
+                pending_chunks = self._async_compaction_uncovered_units(chunks, covered_ids)
+                leaf_count = self._async_compaction_depth0_leaf_count(conn, batch_id)
+                if (
+                    not pending_chunks
+                    and leaf_count >= int(batch_row["expected_leaf_count"])
+                    and covered_ids
+                    and min(covered_ids) == int(batch_row["frontier_start_store_id"])
+                    and max(covered_ids) == int(batch_row["frontier_end_store_id"])
+                ):
+                    # All recomputed chunks are covered. Reconcile the
+                    # denormalized counter with reality: resume re-chunking
+                    # may have persisted extra (split) leaves, so equality
+                    # with expected_leaf_count is not required.
+                    self._async_compaction_refresh_coverage_hash(conn, batch_id)
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'ready', "
+                        "prepared_leaf_count = ?, updated_at = ? WHERE batch_id = ?",
+                        (leaf_count, now, batch_id),
+                    )
+                    conn.commit()
+                    return self._async_compaction_batch_summary(
                         conn.execute(
-                            "UPDATE compaction_batches SET state = 'ready', updated_at = ? WHERE batch_id = ?",
-                            (now, batch_id),
-                        )
-                        conn.commit()
-                        return self._async_compaction_batch_summary(
-                            conn.execute(
-                                "SELECT * FROM compaction_batches WHERE batch_id = ?",
-                                (batch_id,),
-                            ).fetchone()
-                        )
+                            "SELECT * FROM compaction_batches WHERE batch_id = ?",
+                            (batch_id,),
+                        ).fetchone()
+                    )
             else:
                 # ABC-6 monotonic prep frontier: never re-summarize a
                 # range covered by an active batch or already compacted.
@@ -1395,7 +1400,21 @@ class AsyncCompactionMixin:
             final_row = conn.execute(
                 "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()
-            if final_row["state"] == "preparing" and int(final_row["prepared_leaf_count"]) == int(final_row["expected_leaf_count"]):
+            # Reconcile the denormalized counter with the persisted depth-0
+            # leaves: sub-run splits from resume re-chunking legitimately
+            # persist more leaves than the original expected count.
+            actual_leaf_count = self._async_compaction_depth0_leaf_count(conn, batch_id)
+            if int(final_row["prepared_leaf_count"] or 0) != actual_leaf_count:
+                conn.execute(
+                    "UPDATE compaction_batches SET prepared_leaf_count = ?, "
+                    "updated_at = ? WHERE batch_id = ?",
+                    (actual_leaf_count, time.time(), batch_id),
+                )
+                conn.commit()
+                final_row = conn.execute(
+                    "SELECT * FROM compaction_batches WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+            if final_row["state"] == "preparing" and int(final_row["prepared_leaf_count"]) >= int(final_row["expected_leaf_count"]):
                 # Leaves complete: try sealed (complete-fanin) parent prep.
                 # Parents are bonus work — a failure leaves the batch
                 # leaf-only ready.
@@ -1439,6 +1458,19 @@ class AsyncCompactionMixin:
             return summary
         except Exception:
             logger.exception("async background compaction preparation failed")
+            # Never strand a claimed batch in 'preparing': hand it back so
+            # the next pass (or bind recovery) can resume it promptly.
+            try:
+                if "batch_id" in locals() and "conn" in locals():
+                    conn.execute(
+                        "UPDATE compaction_batches SET state = 'pending', "
+                        "lease_expires_at = NULL, updated_at = ? "
+                        "WHERE batch_id = ? AND state = 'preparing'",
+                        (time.time(), batch_id),
+                    )
+                    conn.commit()
+            except Exception:
+                pass
             return None
         finally:
             if pass_batch_id is not None:
@@ -1615,6 +1647,53 @@ class AsyncCompactionMixin:
                 continue
             pairs.append((msg, store_id))
         return pairs or None
+
+    @staticmethod
+    def _async_compaction_depth0_leaf_count(conn, batch_id: str) -> int:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM pending_summary_nodes WHERE batch_id = ? AND depth = 0",
+            (batch_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    @staticmethod
+    def _async_compaction_covered_leaf_ids(conn, batch_id: str):
+        covered = set()
+        for (source_ids_json,) in conn.execute(
+            "SELECT source_ids FROM pending_summary_nodes WHERE batch_id = ? AND depth = 0",
+            (batch_id,),
+        ).fetchall():
+            try:
+                covered.update(json.loads(source_ids_json))
+            except (TypeError, ValueError):
+                continue
+        return covered
+
+    @staticmethod
+    def _async_compaction_uncovered_units(chunks, covered_ids):
+        """Split recomputed chunks into units of not-yet-covered source ids.
+
+        Exact-tuple matching stranded batches when resume re-chunking
+        shifted a boundary: a covered range reappearing as a different
+        tuple was re-summarized, inflating prepared_leaf_count past
+        expected_leaf_count and duplicating source ids. Coverage by
+        source id is the stable identity — fully covered chunks are
+        skipped and partially covered chunks contribute only their
+        uncovered runs, so a resume never duplicates a source id.
+        """
+        units = []
+        for chunk in chunks:
+            run = []
+            for pair in chunk:
+                if pair[1] in covered_ids:
+                    if run:
+                        units.append(run)
+                        run = []
+                else:
+                    run.append(pair)
+            if run:
+                units.append(run)
+        return units
 
     @staticmethod
     def _async_compaction_split_chunks(eligible, working_chunk_tokens: int):
@@ -1812,10 +1891,14 @@ class AsyncCompactionMixin:
                     all_source_ids.extend(json.loads(row["source_ids"]))
                 if sorted(all_source_ids) != all_source_ids or len(set(all_source_ids)) != len(all_source_ids):
                     return reject("pending_coverage_gap")
+                # Leaf count is not an equality invariant: resume
+                # re-chunking may legitimately persist extra split leaves.
+                # Require at least the expected number so a missing leaf
+                # rejects; uniqueness, range span, and the identity-hash
+                # checks below are the coverage safety net.
                 if not leaf_rows or min(all_source_ids) != int(batch["frontier_start_store_id"]) \
                         or max(all_source_ids) != int(batch["frontier_end_store_id"]) \
-                        or int(batch["prepared_leaf_count"]) != int(batch["expected_leaf_count"]) \
-                        or len(leaf_rows) != int(batch["expected_leaf_count"]):
+                        or len(leaf_rows) < int(batch["expected_leaf_count"]):
                     return reject("pending_coverage_gap")
 
                 # Depth > 0 rows must reference existing same-batch rows and
