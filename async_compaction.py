@@ -40,8 +40,50 @@ _DEBUG_LOGGING = False
 def _set_debug_logging(enabled: bool) -> None:
     global _DEBUG_LOGGING
     _DEBUG_LOGGING = bool(enabled)
-    if _DEBUG_LOGGING and logger.getEffectiveLevel() > logging.DEBUG:
-        logger.setLevel(logging.DEBUG)
+    if _DEBUG_LOGGING:
+        if logger.getEffectiveLevel() > logging.DEBUG:
+            logger.setLevel(logging.DEBUG)
+        _attach_debug_handler()
+    else:
+        for handler in list(logger.handlers):
+            if getattr(handler, "_hermes_lcm_async_debug", False):
+                logger.removeHandler(handler)
+                handler.close()
+
+
+def _attach_debug_handler() -> None:
+    """Give this logger its own DEBUG handler so the flag alone surfaces
+    records even though the host's root agent.log handler sits at INFO.
+
+    Writes to the global ``$HERMES_HOME/logs/agent.log`` (falling back to
+    stderr) with a filter restricting it to this logger only, so no
+    other logger's DEBUG output is affected.
+    """
+    if any(getattr(h, "_hermes_lcm_async_debug", False) for h in logger.handlers):
+        return
+
+    def _only_this_logger(record: logging.LogRecord) -> bool:
+        return record.name == __name__
+
+    handler: logging.Handler
+    try:
+        import os as _os
+        from pathlib import Path as _Path
+
+        log_path = _Path(
+            _os.environ.get("HERMES_HOME", "~/.hermes")
+        ).expanduser() / "logs" / "agent.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    except Exception:
+        handler = logging.StreamHandler()
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    handler.addFilter(_only_this_logger)
+    handler._hermes_lcm_async_debug = True  # type: ignore[attr-defined]
+    logger.addHandler(handler)
 
 
 def _debug_log(msg: str, *args: Any) -> None:

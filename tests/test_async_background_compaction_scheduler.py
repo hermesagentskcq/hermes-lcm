@@ -251,6 +251,9 @@ def test_debug_flag_surfaces_scheduler_decisions(caplog):
 
     ac._set_debug_logging(True)
     try:
+        assert any(
+            getattr(h, "_hermes_lcm_async_debug", False) for h in ac.logger.handlers
+        ), "debug flag must attach a dedicated DEBUG handler (root handler is INFO)"
         scheduler = _AsyncCompactionScheduler()
         done = []
         caplog.clear()
