@@ -92,6 +92,12 @@ class _AsyncCompactionScheduler:
         self._owned_keys: Dict[object, set[Tuple[str, str]]] = {}
         self._key_owners: Dict[Tuple[str, str], set[object]] = {}
         self._cancelled_owners: set[object] = set()
+        # One retry timer per key: (timer, job, context captured at arm
+        # time, owner). Fires re-enqueue the key under the captured
+        # context so batches whose backoff elapses while the session is
+        # idle are retried without waiting for the next turn/session
+        # bind.
+        self._delayed: Dict[Tuple[str, str], Tuple[threading.Timer, Callable[[], None], contextvars.Context, object]] = {}
 
     def configure_max_workers(self, max_workers: int) -> None:
         with self._condition:
@@ -128,29 +134,67 @@ class _AsyncCompactionScheduler:
             if not owned:
                 self._owned_keys.pop(owner, None)
 
+    def _enqueue_locked(self, key, job, ctx, *, owner=None) -> bool:
+        """Enqueue ``job`` under caller-captured ``ctx``. Condition held."""
+        if key in self._queued_keys:
+            self._track_owner_locked(key, owner)
+            return True
+        if key in self._active_keys:
+            self._follow_up[key] = (job, ctx)
+            self._track_owner_locked(key, owner)
+            self._condition.notify_all()
+            return True
+        if len(self._jobs) >= self._max_pending_jobs:
+            logger.warning("async background compaction queue full; deferring %s", key)
+            return False
+        self._jobs.append((key, job, ctx))
+        self._queued_keys.add(key)
+        self._track_owner_locked(key, owner)
+        self._ensure_workers_locked()
+        self._condition.notify_all()
+        return True
+
     def schedule(self, key, job, *, owner=None) -> bool:
+        # Capture the caller's context (profile secret scope is a
+        # contextvar; bare worker threads start with an empty one).
+        ctx = contextvars.copy_context()
         with self._condition:
             if owner is not None:
                 self._cancelled_owners.discard(owner)
-            if key in self._queued_keys:
-                self._track_owner_locked(key, owner)
-                return True
-            if key in self._active_keys:
-                # Capture the caller's context (profile secret scope is a
-                # contextvar; bare worker threads start with an empty one).
-                self._follow_up[key] = (job, contextvars.copy_context())
-                self._track_owner_locked(key, owner)
-                self._condition.notify_all()
-                return True
-            if len(self._jobs) >= self._max_pending_jobs:
-                logger.warning("async background compaction queue full; deferring %s", key)
-                return False
-            self._jobs.append((key, job, contextvars.copy_context()))
-            self._queued_keys.add(key)
-            self._track_owner_locked(key, owner)
-            self._ensure_workers_locked()
-            self._condition.notify_all()
+            return self._enqueue_locked(key, job, ctx, owner=owner)
+
+    def schedule_delayed(self, key, job, delay_seconds: float, *, owner=None) -> bool:
+        """Re-enqueue ``key`` after ``delay_seconds`` (one timer per key).
+
+        Used for retry backoff: a batch left ``pending`` with a future
+        ``next_retry_at`` must be retried when the backoff elapses even
+        if no turn or session bind arrives in the meantime. The job runs
+        under the context captured here, not the timer thread's empty
+        context. Re-arming a key replaces its previous timer.
+        """
+        delay = min(3600.0, max(1.0, float(delay_seconds)))
+        with self._condition:
+            if owner is not None:
+                self._cancelled_owners.discard(owner)
+            previous = self._delayed.pop(key, None)
+            if previous is not None:
+                previous[0].cancel()
+            ctx = contextvars.copy_context()
+            timer = threading.Timer(delay, self._fire_delayed, args=(key,))
+            timer.daemon = True
+            self._delayed[key] = (timer, job, ctx, owner)
+            timer.start()
             return True
+
+    def _fire_delayed(self, key) -> None:
+        with self._condition:
+            entry = self._delayed.pop(key, None)
+            if entry is None:
+                return
+            _timer, job, ctx, owner = entry
+            if owner is not None and owner in self._cancelled_owners:
+                return
+            self._enqueue_locked(key, job, ctx, owner=owner)
 
     def drain_owner(self, owner, timeout: float | None = None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
@@ -179,6 +223,10 @@ class _AsyncCompactionScheduler:
                 self._queued_keys.discard(key)
                 self._follow_up.pop(key, None)
                 self._release_key_owners_if_idle_locked(key)
+            for key, entry in list(self._delayed.items()):
+                if entry[3] is owner or key in keys:
+                    entry[0].cancel()
+                    self._delayed.pop(key, None)
             self._condition.notify_all()
 
     def _run(self) -> None:
@@ -987,6 +1035,15 @@ class AsyncCompactionMixin:
             logger.exception("async background compaction preparation failed")
             return None
         finally:
+            # Arm a retry timer before releasing the connection so a
+            # batch left waiting on a backoff is retried when the
+            # backoff elapses, even with no further triggers.
+            try:
+                self._arm_async_compaction_retry_timer(
+                    conn, conversation_id, session_id
+                )
+            except Exception:
+                pass
             if not own_conn:
                 conn.row_factory = previous_row_factory
             if own_conn and private_conn is not None:
@@ -1542,6 +1599,49 @@ class AsyncCompactionMixin:
         return bool(
             getattr(self._config, "async_background_compaction_worker_enabled", False)
         )
+
+    def _arm_async_compaction_retry_timer(self, conn, conversation_id, session_id) -> None:
+        """Re-arm a prep pass for the earliest future retry, if any.
+
+        Called from ``prepare_background_compaction_once``'s finally so
+        every exit path that leaves a batch ``pending``/``failed`` with
+        a future ``next_retry_at`` (guard pause, failure, not-yet-due)
+        gets a timer instead of waiting for the next turn or session
+        bind — the trigger-starvation hang. No-op when no batch is
+        waiting on a backoff.
+        """
+        try:
+            row = conn.execute(
+                "SELECT MIN(next_retry_at) FROM compaction_batches "
+                "WHERE conversation_id = ? AND state IN ('pending', 'failed') "
+                "AND next_retry_at IS NOT NULL AND next_retry_at > ?",
+                (conversation_id, time.time()),
+            ).fetchone()
+            if not row or row[0] is None:
+                return
+            delay = float(row[0]) - time.time()
+            if delay <= 0:
+                return
+
+            def _retry() -> None:
+                try:
+                    messages = self._store.get_session_messages_after(
+                        session_id, after_store_id=0
+                    )
+                except Exception:
+                    logger.exception("async background compaction retry fetch failed")
+                    return
+                if messages:
+                    self.prepare_background_compaction_once(messages)
+
+            _ASYNC_COMPACTION_SCHEDULER.schedule_delayed(
+                (conversation_id, session_id),
+                _retry,
+                delay,
+                owner=getattr(self, "_async_compaction_owner", self),
+            )
+        except Exception:
+            logger.exception("async background compaction retry arming failed")
 
     def _schedule_async_compaction(self, snapshot) -> None:
         """Enqueue one prep pass; never summarize inline (OI-AB-1).

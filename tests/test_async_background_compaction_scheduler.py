@@ -194,3 +194,48 @@ def test_scheduler_propagates_caller_context_to_worker():
     while not seen and time.monotonic() < deadline:
         time.sleep(0.02)
     assert seen == ["coder-profile-scope"]
+
+
+def test_schedule_delayed_fires_under_caller_context():
+    """A retry armed while idle must fire after its delay under the
+    context captured at arm time (not the timer thread's empty one)."""
+    scope = contextvars.ContextVar("test_delayed_scope", default=None)
+    scheduler = _AsyncCompactionScheduler()
+    seen = []
+
+    def job():
+        seen.append(scope.get())
+
+    token = scope.set("armed-scope")
+    try:
+        assert scheduler.schedule_delayed(("db", "conv"), job, 0.1, owner="engine-1") is True
+    finally:
+        scope.reset(token)
+
+    deadline = time.monotonic() + 5
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert seen == ["armed-scope"]
+
+
+def test_schedule_delayed_rearm_replaces_timer():
+    """Re-arming a key cancels the earlier timer; only the latest fires."""
+    scheduler = _AsyncCompactionScheduler()
+    fired = []
+    scheduler.schedule_delayed(("db", "conv"), lambda: fired.append("first"), 0.2)
+    scheduler.schedule_delayed(("db", "conv"), lambda: fired.append("second"), 0.2)
+    deadline = time.monotonic() + 3
+    while len(fired) < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.3)  # allow any duplicate fire to land
+    assert fired == ["second"]
+
+
+def test_cancel_owner_cancels_delayed_retry():
+    """Session shutdown must drop armed retry timers, not just queued jobs."""
+    scheduler = _AsyncCompactionScheduler()
+    fired = []
+    scheduler.schedule_delayed(("db", "conv"), lambda: fired.append(True), 0.1, owner="engine-1")
+    scheduler.cancel_owner("engine-1")
+    time.sleep(0.4)
+    assert fired == []
