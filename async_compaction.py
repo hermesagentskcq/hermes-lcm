@@ -13,6 +13,7 @@ async debt (ABC-1, ABC-2).
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -84,10 +85,10 @@ class _AsyncCompactionScheduler:
         self._max_pending_jobs = max(1, int(max_pending_jobs))
         self._max_workers = 1
         self._workers: set[threading.Thread] = set()
-        self._jobs: deque[Tuple[Tuple[str, str], Callable[[], None]]] = deque()
+        self._jobs: deque[Tuple[Tuple[str, str], Callable[[], None], contextvars.Context]] = deque()
         self._queued_keys: set[Tuple[str, str]] = set()
         self._active_keys: set[Tuple[str, str]] = set()
-        self._follow_up: Dict[Tuple[str, str], Callable[[], None]] = {}
+        self._follow_up: Dict[Tuple[str, str], Tuple[Callable[[], None], contextvars.Context]] = {}
         self._owned_keys: Dict[object, set[Tuple[str, str]]] = {}
         self._key_owners: Dict[Tuple[str, str], set[object]] = {}
         self._cancelled_owners: set[object] = set()
@@ -135,14 +136,16 @@ class _AsyncCompactionScheduler:
                 self._track_owner_locked(key, owner)
                 return True
             if key in self._active_keys:
-                self._follow_up[key] = job
+                # Capture the caller's context (profile secret scope is a
+                # contextvar; bare worker threads start with an empty one).
+                self._follow_up[key] = (job, contextvars.copy_context())
                 self._track_owner_locked(key, owner)
                 self._condition.notify_all()
                 return True
             if len(self._jobs) >= self._max_pending_jobs:
                 logger.warning("async background compaction queue full; deferring %s", key)
                 return False
-            self._jobs.append((key, job))
+            self._jobs.append((key, job, contextvars.copy_context()))
             self._queued_keys.add(key)
             self._track_owner_locked(key, owner)
             self._ensure_workers_locked()
@@ -170,7 +173,7 @@ class _AsyncCompactionScheduler:
                 self._cancelled_owners.add(owner)
             keys = set(self._owned_keys.get(owner, ()))
             self._jobs = deque(
-                (key, job) for key, job in self._jobs if key not in keys
+                item for item in self._jobs if item[0] not in keys
             )
             for key in keys:
                 self._queued_keys.discard(key)
@@ -183,18 +186,20 @@ class _AsyncCompactionScheduler:
             with self._condition:
                 while not self._jobs:
                     self._condition.wait()
-                key, job = self._jobs.popleft()
+                key, job, ctx = self._jobs.popleft()
                 self._queued_keys.discard(key)
                 self._active_keys.add(key)
             while True:
                 try:
-                    job()
+                    # Run under the context captured at schedule() time so
+                    # contextvar-bound profile secret scopes are visible.
+                    ctx.run(job)
                 except Exception:
                     logger.exception("async background compaction job failed for %s", key)
                 with self._condition:
                     follow_up = self._follow_up.pop(key, None)
                     if follow_up is not None:
-                        job = follow_up
+                        job, ctx = follow_up
                         self._condition.notify_all()
                         continue
                     self._active_keys.discard(key)

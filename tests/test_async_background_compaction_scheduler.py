@@ -5,10 +5,12 @@ Covers ABC-8, ABC-17, OI-AB-1, OI-AB-7.
 
 from __future__ import annotations
 
+import contextvars
 import time
 
 import pytest
 
+from hermes_lcm.async_compaction import _AsyncCompactionScheduler
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.db_bootstrap import ensure_async_compaction_tables
 from hermes_lcm.engine import LCMEngine
@@ -169,3 +171,26 @@ def test_retention_prunes_old_terminal_batches_only(tmp_path):
         assert "recent-54" in remaining
     finally:
         engine.shutdown()
+
+
+def test_scheduler_propagates_caller_context_to_worker():
+    """Profile secret scope is a contextvar; bare worker threads start with
+    an empty context, so jobs must run under the context captured at
+    schedule() time (regression: UnscopedSecretError in background prep)."""
+    scope = contextvars.ContextVar("test_secret_scope", default=None)
+    scheduler = _AsyncCompactionScheduler()
+    seen = []
+
+    def job():
+        seen.append(scope.get())
+
+    token = scope.set("coder-profile-scope")
+    try:
+        assert scheduler.schedule(("db", "conv"), job, owner="engine-1") is True
+    finally:
+        scope.reset(token)
+
+    deadline = time.monotonic() + 5
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert seen == ["coder-profile-scope"]
